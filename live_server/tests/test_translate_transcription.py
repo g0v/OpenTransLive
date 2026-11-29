@@ -30,11 +30,26 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
         for name, mock in patches.items():
             stack.enter_context(patch.object(ts, name, mock))
 
-    async def _run(self, text: str, partial: bool = False) -> dict:
+    async def _run(self, text: str, partial: bool = False, cached: dict | None = None) -> dict:
         data = {"text": text, "partial": partial, "start_time": 1.0, "end_time": 2.0}
         return await ts.translate_transcription(
-            "room", data, {"transcriptions": []}, None, skip_correction=False
+            "room", data, cached or {"transcriptions": []}, None, skip_correction=False
         )
+
+    async def test_only_partials_are_anchored_to_the_previous_correction(self) -> None:
+        cached = {"transcriptions": [],
+                  "partial": {"start_time": 1.0, "result": {"corrected": "hello Sean Gau"}}}
+        await self._run("hello Jason and friends here", partial=True, cached=cached)
+        self.assertEqual(self.translator.correct.call_args.kwargs["prev_corrected"], "hello Sean Gau")
+        await self._run("hello Jason and friends here", partial=False, cached=cached)
+        self.assertEqual(self.translator.correct.call_args.kwargs["prev_corrected"], "")
+
+    async def test_corrector_gets_glossary_spellings_of_the_source_language_and_english(self) -> None:
+        glossary = [{"zh-TW": "高聖", "en": "Sean Gau", "ja": "ガウ"}]
+        with (patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)),
+              patch.object(ts, "get_session_scribe_language", AsyncMock(return_value="yue"))):
+            await self._run("一段夠長的正式句子")
+        self.assertEqual(self.translator.correct.call_args.kwargs["keywords"], "高聖, Sean Gau")
 
     async def test_room_without_target_languages_delivers_corrected_line_as_source(self) -> None:
         self.rules = [{"from": "Shaun", "to": "Sean", "target": ts.FLOW_TARGET}]
@@ -127,6 +142,22 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
     async def test_committed_language_applies_the_language_dictionary(self) -> None:
         self.rules = [{"from": "T:", "to": "DE:", "target": "de"}]
         self.assertEqual(await self._committed("de"), "DE:line")
+
+
+
+class GlossaryKeywordsTest(unittest.TestCase):
+    ENTRIES = [{"zh-Hant-TW": "高聖", "en-US": "Sean Gau", "ja": "ガウ", "ko": "가우"}]
+
+    def test_without_a_source_language_every_spelling_is_kept(self) -> None:
+        self.assertEqual(ts.glossary_keywords(self.ENTRIES), ["高聖", "Sean Gau", "ガウ", "가우"])
+
+    def test_source_language_codes_of_either_provider_filter_the_same_way(self) -> None:
+        for source in ("zho", "cmn-Hant-TW", "yue", "zh"):
+            self.assertEqual(ts.glossary_keywords(self.ENTRIES, source), ["高聖", "Sean Gau"], source)
+        self.assertEqual(ts.glossary_keywords(self.ENTRIES, "jpn"), ["Sean Gau", "ガウ"])
+
+    def test_unrecognised_source_language_keeps_every_spelling(self) -> None:
+        self.assertEqual(len(ts.glossary_keywords(self.ENTRIES, "xx")), 4)
 
 
 if __name__ == "__main__":

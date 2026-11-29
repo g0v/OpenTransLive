@@ -29,14 +29,28 @@ class ProviderKeytermsTest(unittest.IsolatedAsyncioTestCase):
         url, _ = _manager("elevenlabs", ["g0v", "台北市政府"])._connect_target()
         self.assertEqual(parse_qs(urlparse(url).query)["keyterms"], ["g0v", "台北市政府"])
 
-    def test_elevenlabs_drops_terms_past_its_documented_limits_instead_of_truncating(self) -> None:
+    def test_elevenlabs_v2_drops_terms_past_its_limits_instead_of_truncating(self) -> None:
         exact, over = "a" * 20, "b" * 21
         terms = [exact, over, *(f"t{i}" for i in range(60))]
-        sent = parse_qs(urlparse(_manager("elevenlabs", terms)._connect_target()[0]).query)["keyterms"]
+        sent = parse_qs(urlparse(_manager("elevenlabs-v2", terms)._connect_target()[0]).query)["keyterms"]
         self.assertEqual(len(sent), 50)
         self.assertEqual(sent[0], exact)
         self.assertNotIn(over, sent)
         self.assertNotIn(over[:20], sent)
+
+    def test_elevenlabs_v3_takes_longer_and_more_terms(self) -> None:
+        exact, over = "a" * 50, "b" * 51
+        terms = [exact, over, *(f"t{i}" for i in range(120))]
+        kept = _manager("elevenlabs", terms).keyterms
+        self.assertEqual(len(kept), 100)
+        self.assertEqual(kept[0], exact)
+        self.assertNotIn(over, kept)
+
+    def test_elevenlabs_v3_drops_terms_past_the_total_length(self) -> None:
+        terms = [f"{i:02d}" + "x" * 38 for i in range(30)]  # 40 chars each
+        kept = _manager("elevenlabs", terms).keyterms
+        self.assertEqual(kept, terms[:25])
+        self.assertEqual(sum(map(len, kept)), 1000)
 
     def test_without_pins_elevenlabs_omits_the_billed_parameter(self) -> None:
         url, _ = _manager("elevenlabs")._connect_target()

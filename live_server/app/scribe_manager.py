@@ -126,6 +126,20 @@ def _match_key(text: str) -> tuple[str, list[int]] | None:
     return (key, ends) if len(key) == len(ends) else None
 
 
+# A final this much shorter than the interim it replaces lost the turn's head rather
+# than revised it. Interims shorter than the minimum are left alone: on a few words
+# a legitimate re-recognition can easily halve the length.
+_SHRUNK_FINAL_RATIO = 0.5
+_SHRUNK_FINAL_MIN_INTERIM_WORDS = 6
+
+
+def _final_shrank(final: str, interim: str) -> bool:
+    """Whether `final` dropped most of what its `interim` already showed."""
+    interim_words = approx_word_count(interim)
+    return (interim_words >= _SHRUNK_FINAL_MIN_INTERIM_WORDS
+            and approx_word_count(final) < interim_words * _SHRUNK_FINAL_RATIO)
+
+
 def _committed_end(key: str, committed: str) -> int:
     """Position in `key` just after the committed text it repeats: the first
     occurrence, near where it sits in the committed text, of a piece of the committed
@@ -270,6 +284,7 @@ class ScribeSessionManager:
     # term would bias the model toward a word nobody says.
     MAX_KEYTERMS: int | None = None
     MAX_KEYTERM_CHARS: int | None = None
+    MAX_KEYTERMS_TOTAL_CHARS: int | None = None
 
     def _connect_target(self) -> tuple[str, dict]:
         """Return the (url, extra headers) this provider's socket is opened with."""
@@ -421,6 +436,17 @@ class ScribeSessionManager:
                 f"{self.session_id}; {len(kept) - self.MAX_KEYTERMS} dropped"
             )
             kept = kept[:self.MAX_KEYTERMS]
+        if self.MAX_KEYTERMS_TOTAL_CHARS is not None:
+            total = 0
+            for i, term in enumerate(kept):
+                total += len(term)
+                if total > self.MAX_KEYTERMS_TOTAL_CHARS:
+                    logger.warning(
+                        f"{self.PROVIDER}: keyterms over {self.MAX_KEYTERMS_TOTAL_CHARS} "
+                        f"chars in total for {self.session_id}; {len(kept) - i} dropped"
+                    )
+                    kept = kept[:i]
+                    break
         self.keyterms = kept
 
     def get_usage_stats(self) -> dict:
@@ -783,6 +809,8 @@ class ScribeSessionManager:
 
     async def handle_transcript(self, transcript: str, partial: bool):
         try:
+            # The interim this final replaces, read before the forced path clears it.
+            interim = self.last_partial_text
             # A final that ends a sentence was not cut mid-speech or mid-sentence.
             sentence_end = not partial and ends_sentence(transcript)
             # Strip trailing clause/hesitation punctuation while keeping a sentence-final
@@ -810,6 +838,14 @@ class ScribeSessionManager:
                     self._forced_key = None  # the provider closed that turn
             if not transcript:
                 return
+            if not partial and _final_shrank(transcript, interim):
+                # A forced split, or Gemini on mixed-language speech, sometimes finals a
+                # turn as just its last few words; the interim still holds the rest.
+                logger.warning(
+                    f"Final much shorter than interim for {self.session_id}, keeping "
+                    f"interim: final={transcript!r}, interim={interim!r}"
+                )
+                transcript = interim
             # A minimum length only means something where a single character is not a
             # word: a very short alphabetic fragment is almost always ASR noise, while
             # one or two Han/kana/Hangul characters can be a complete reply. Longer
@@ -1085,6 +1121,9 @@ class ScribeSessionManager:
         try:
             while self.is_running:
                 if retry_count > 0:
+                    # The audio that would continue the open segment is drained below,
+                    # so commit what was heard instead of dropping it with the socket.
+                    self._commit_open_segment("Committing open segment before reconnect")
                     # First reconnect is immediate to minimize the transcription gap after
                     # a server-initiated close (queue_overflow / idle drop); later attempts
                     # back off exponentially.
@@ -1253,7 +1292,7 @@ _ELEVENLABS_LANGUAGES = {
 _ELEVENLABS_LANGUAGES.update({code: code for code in list(_ELEVENLABS_LANGUAGES.values())})
 
 
-def _elevenlabs_language(tag: str) -> str | None:
+def elevenlabs_language(tag: str) -> str | None:
     """Scribe's ISO 639-3 code for a code or BCP-47 tag ("zh-Hant-TW", "jpn"), or None."""
     normalized = normalize_language_code(tag or "")
     if not normalized:
@@ -1268,10 +1307,10 @@ def scribe_secondary_languages(language_code: str, translate_languages) -> list[
     to language_code); unmapped languages are skipped."""
     if not (language_code or "").strip():
         return []
-    primary = _elevenlabs_language(language_code)
+    primary = elevenlabs_language(language_code)
     out: list[str] = []
     for tag in translate_languages:
-        code = _elevenlabs_language(tag)
+        code = elevenlabs_language(tag)
         if code and code != primary and code not in out:
             out.append(code)
     return out
@@ -1312,9 +1351,11 @@ class ElevenLabsScribeManager(ScribeSessionManager):
     IDLE_OUTPUT_STALL_TIMEOUT = SCRIBE_SETTINGS[
         "ELEVENLABS_IDLE_OUTPUT_STALL_TIMEOUT_SECS"
     ]
-    # Scribe v3 Live / v2 Realtime keyterm prompting (billed as an add-on per audio hour).
-    MAX_KEYTERMS = 50
-    MAX_KEYTERM_CHARS = 20
+    # Scribe v3 Live keyterm prompting (billed as an add-on per audio hour). Measured
+    # against the live API: past these limits the session is refused (invalid_request).
+    MAX_KEYTERMS = 100
+    MAX_KEYTERM_CHARS = 50
+    MAX_KEYTERMS_TOTAL_CHARS = 1000
     # The latest partial of the open segment and the latest non-empty commit, kept so
     # a reconnected socket can be handed the text the previous one ended on; and that
     # previous_text itself, sent with the first audio chunk of the new socket.
@@ -1500,6 +1541,9 @@ class ElevenLabsV2ScribeManager(ElevenLabsScribeManager):
 
     PROVIDER = "elevenlabs-v2"
     MODEL_ID = "scribe_v2_realtime"
+    MAX_KEYTERMS = 50
+    MAX_KEYTERM_CHARS = 20
+    MAX_KEYTERMS_TOTAL_CHARS = None
 
 
 SCRIBE_MANAGERS = {

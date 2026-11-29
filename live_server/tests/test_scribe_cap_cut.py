@@ -94,6 +94,38 @@ class CapCutAndJoinTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.m._forced_key)
         self.assertIsNone(self.m.seg_start_time)
 
+    async def test_final_much_shorter_than_its_interim_keeps_the_interim(self) -> None:
+        interim = "我們今天要討論的是開源即時字幕系統"
+        await self.m.handle_transcript(interim, True)
+        await self.m.handle_transcript("字幕系統。", False)
+        commits = [t["text"] for t in self.out if not t["partial"]]
+        self.assertEqual(commits, [interim])
+
+    async def test_final_that_revises_its_interim_is_used(self) -> None:
+        await self.m.handle_transcript("我們今天要討論的是開源及時字幕系統", True)
+        await self.m.handle_transcript("我們今天要討論的是開源即時字幕。", False)
+        commits = [t["text"] for t in self.out if not t["partial"]]
+        self.assertEqual(commits, ["我們今天要討論的是開源即時字幕。"])
+
+    async def test_reconnect_commits_the_open_segment_instead_of_dropping_it(self) -> None:
+        await self.m.handle_transcript("我們今天要討論的是開源即時字幕系統", True)
+        self.m.api_key = "key"
+        connects = 0
+
+        def failing_connect(*_a, **_kw):
+            nonlocal connects
+            connects += 1
+            raise OSError("connection refused")
+
+        with patch.object(scribe_manager, "ws_connect", failing_connect):
+            task = asyncio.create_task(self.m.start())
+            while connects < 2:
+                await asyncio.sleep(0.01)
+            await self.m.stop()
+            await task
+        commits = [t["text"] for t in self.out if not t["partial"]]
+        self.assertEqual(commits, ["我們今天要討論的是開源即時字幕系統"])
+
     async def test_cjk_short_commits_join_without_ascii_space(self) -> None:
         await self.m.handle_transcript("你好", False)
         await self.m.handle_transcript("世界我們一起來參加活動吧", False)

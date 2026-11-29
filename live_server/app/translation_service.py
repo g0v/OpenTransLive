@@ -13,6 +13,7 @@ from .logger_config import setup_logger, log_exception
 from .socket_schema import is_finite_number
 from .text_script import approx_word_count, should_force_traditional, to_simplified, to_taiwan_traditional
 from .translators import get_translator
+from .scribe_manager import elevenlabs_language
 
 logger = setup_logger(__name__)
 
@@ -640,18 +641,34 @@ def glossary_entry_is_inert(entry: dict[str, str]) -> bool:
     return len({spelling.casefold() for spelling in entry.values()}) < 2
 
 
-def glossary_keywords(entries: list[dict[str, str]], cap: int = _GLOSSARY_KEYWORD_CAP) -> list[str]:
-    """Every spelling in the glossary, deduped in entry order.
+def _glossary_language_family(tag: str) -> str | None:
+    """The language a glossary key or scribe language belongs to, for matching
+    the two; Cantonese counts as Chinese, since both are written in Han."""
+    code = elevenlabs_language(tag)
+    return "zho" if code == "yue" else code
+
+
+def glossary_keywords(entries: list[dict[str, str]], source_language: str = "",
+                      cap: int = _GLOSSARY_KEYWORD_CAP) -> list[str]:
+    """Glossary spellings for the correction pass, deduped in entry order.
 
     Fed to the correction pass: a glossary swap is a literal match, so a name the
     ASR mangles ("Shaun Gow" for "Sean Gau") never matches and the term silently
     does nothing. Showing the corrector the wanted spellings gives it the chance
     to fix the name first, which is what the swap then keys off.
+
+    With a forced source language, only that language's spellings and English
+    ones are kept: the corrector would otherwise rewrite the source line into a
+    target language's spelling. An unrecognised source language keeps them all.
     """
+    source = _glossary_language_family(source_language)
+    keep = {source, "eng"} if source else None
     out: list[str] = []
     seen: set[str] = set()
     for entry in entries:
-        for term in entry.values():
+        for lang, term in entry.items():
+            if keep is not None and _glossary_language_family(lang) not in keep:
+                continue
             if term in seen:
                 continue
             seen.add(term)
@@ -927,7 +944,7 @@ async def translate_transcription(
     # has already been swapped into the text, so repeating the other languages'
     # spellings there would just be prompt noise.
     correct_keywords = ', '.join(
-        list(ranked) + [t for t in glossary_keywords(glossary) if t not in ranked]
+        list(ranked) + [t for t in glossary_keywords(glossary, scribe_language) if t not in ranked]
     )
 
     translated_lists = {language: [] for language in languages}
@@ -938,11 +955,13 @@ async def translate_transcription(
                 translated_lists[language].append(translated_dict.get(language, ""))
 
     translated_context = {lang: ' '.join(translated_lists[lang]) for lang in languages}
-    # Previous partial's result, shared by the correction and translation stages so
-    # both keep the in-progress line consistent instead of re-editing it on each
-    # partial.
+    # Previous partial's result, so the in-progress line stays consistent instead of
+    # being re-edited on each partial. Translation always uses it; correction only
+    # on partials (see prev_corrected below).
     partial_result = carried_partial_result(cached_data.get("partial"), data)
-    prev_corrected = partial_result.get("corrected", "")
+    # A commit is corrected afresh: anchoring it to the partial's correction would
+    # keep a name an early partial misheard and forced onto a keyword.
+    prev_corrected = partial_result.get("corrected", "") if partial else ""
 
     result = {"corrected": corrected_override.strip() if authoritative_correction else text}
 
