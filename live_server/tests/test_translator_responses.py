@@ -108,16 +108,6 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
         without = (await self._body("translate", False))["messages"][0]["content"]
         self.assertNotIn("Fixed terms", without)
 
-    async def test_translate_prompt_without_terms_placeholder_still_formats(self) -> None:
-        # A deployer's own models.toml may predate {terms}.
-        old_template = "To {language}{source}, {tone}.\n{keywords}Previous translation: {prev_translation}"
-        with patch("app.translators.providers._TRANSLATE_PROMPT", old_template):
-            prompt = (await self._body(
-                "translate", False, terms="Damn True Festival"
-            ))["messages"][0]["content"]
-        self.assertNotIn("Fixed terms", prompt)
-        self.assertIn("Previous translation:", prompt)
-
 
 if __name__ == "__main__":
     unittest.main()

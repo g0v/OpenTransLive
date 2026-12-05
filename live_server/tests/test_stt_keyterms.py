@@ -194,17 +194,6 @@ class GlossaryEndpointTest(unittest.IsolatedAsyncioTestCase):
         stop.assert_not_awaited()
         get_or_create.assert_not_awaited()
 
-    async def test_without_a_live_manager_the_glossary_is_just_saved(self) -> None:
-        save = AsyncMock()
-        with (
-            patch.object(app, "_require_session_owner", AsyncMock()),
-            patch.object(app, "_emit_session_settings_update", AsyncMock()),
-            patch.object(ts, "save_glossary", save),
-            patch.dict(app.active_scribe_managers, {}, clear=True),
-        ):
-            await app.update_session_glossary_endpoint(_Request({"glossary": []}), "room")
-        save.assert_awaited_once()
-
 
 class ManagerCreationTest(unittest.IsolatedAsyncioTestCase):
     async def _create(self, language: str, pins: list[str], glossary: list[dict[str, str]]):

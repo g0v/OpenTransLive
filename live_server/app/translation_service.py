@@ -687,10 +687,9 @@ def with_glossary_keywords(keywords, entries: list[dict[str, str]], source_langu
 
     Used for the corrector's keyword list and for STT keyterms. The providers cap
     keyterms, so the keywords (pins) come first and glossary spellings fill what
-    room is left. `keywords` may come straight from stored JSON, so a non-list
-    counts as empty.
+    room is left.
     """
-    out = list(keywords) if isinstance(keywords, (list, tuple)) else []
+    out = list(keywords)
     return out + [t for t in glossary_keywords(entries, source_language) if t not in out]
 
 
@@ -968,7 +967,7 @@ async def translate_transcription(
     # Glossary spellings join only the corrector's keywords: the translator gets
     # the term swapped into its input and listed as a fixed term (translate_line),
     # so repeating the other languages' spellings there would just be noise.
-    correct_keywords = ', '.join(with_glossary_keywords(list(ranked), glossary, scribe_language))
+    correct_keywords = ', '.join(with_glossary_keywords(ranked, glossary, scribe_language))
 
     translated_lists = {language: [] for language in languages}
     for transcription in cached_data.get("transcriptions", []):
