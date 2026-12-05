@@ -2071,7 +2071,15 @@
       });
       listen('segment_updated', function (event) {
         const data = JSON.parse(event.data);
-        if (!data?.segment || !replaceLoadedSegment(data.segment)) return;
+        if (!data?.segment) return;
+        if (!replaceLoadedSegment(data.segment)) {
+          // A missing line inside the loaded range means this buffer fell out of
+          // step; reconnect so segment_snapshot replaces it with server state.
+          const list = transcriptionsData["transcriptions"];
+          const start = data.segment.start_time;
+          if (list.length && start > list[0].start_time && start < list[list.length - 1].start_time) scheduleReconnect();
+          return;
+        }
         syncLanguagesFromData();
         refreshView();
       });
