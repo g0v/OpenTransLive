@@ -46,6 +46,11 @@ class SmtpTlsModeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["port"], 465)
         self.assertTrue(kwargs["use_tls"])
 
+    async def test_subject_starts_with_the_code(self) -> None:
+        send = await self._send(_settings())
+        message = send.await_args.args[0]
+        self.assertEqual(message["Subject"], "123456 is your OpenTransLive login code")
+
     async def test_no_host_skips_sending(self) -> None:
         send = await self._send(_settings(SMTP_HOST=""))
         send.assert_not_awaited()

@@ -257,7 +257,8 @@ async def send_otp_email(email: str, otp: str, email_settings: dict) -> None:
     from email.mime.text import MIMEText
 
     smtp_from = email_settings.get("SMTP_FROM", "noreply@example.com")
-    subject = "Your OpenTransLive login code"
+    # Code leads the subject so Gmail recognises it and offers a copy button.
+    subject = f"{otp} is your OpenTransLive login code"
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
