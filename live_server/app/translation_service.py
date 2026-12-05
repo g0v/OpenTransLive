@@ -823,10 +823,18 @@ async def translate_line(
     # transcript and the shared corrected line stay untouched, so the flow panel
     # and keyword reranking still see what was actually said.
     src_text = apply_glossary(text, build_glossary_map(glossary, language))
-    # The translator only sees keywords the line mentions: a list unrelated to
-    # the input is what models echo back instead of translating it.
+    # The translator only sees keywords and glossary terms the line mentions: a
+    # list unrelated to the input is what models echo back instead of
+    # translating it. The swapped-in spellings are listed as fixed terms, or a
+    # name like "Damn True Festival" reads as an interjection and gets
+    # punctuated or reworded; a keyword already listed there isn't repeated.
     src_lower = src_text.lower()
-    mentioned = ", ".join(kw for kw in keywords if kw.lower() in src_lower)
+    terms: list[str] = []
+    for entry in glossary:
+        dst = entry.get(language)
+        if dst and dst not in terms and dst.lower() in src_lower:
+            terms.append(dst)
+    mentioned = ", ".join(kw for kw in keywords if kw not in terms and kw.lower() in src_lower)
     try:
         async with asyncio.timeout_at(deadline):
             out = await translator.translate(
@@ -835,6 +843,7 @@ async def translate_line(
                 context=context,
                 prev_translation=prev_translation,
                 keywords=mentioned,
+                terms=", ".join(terms),
                 tone=tone,
                 commit=commit,
                 source=scribe_language,
@@ -940,9 +949,9 @@ async def translate_transcription(
     # _KEYWORD_PROMPT_CAP (pins are never capped). The translator further keeps
     # only those its input mentions.
     ranked = rank_keywords(current_keywords, locked_list, _KEYWORD_PROMPT_CAP)
-    # Only the corrector gets the glossary spellings: by translation time the term
-    # has already been swapped into the text, so repeating the other languages'
-    # spellings there would just be prompt noise.
+    # Glossary spellings join only the corrector's keywords: the translator gets
+    # the term swapped into its input and listed as a fixed term (translate_line),
+    # so repeating the other languages' spellings there would just be noise.
     correct_keywords = ', '.join(
         list(ranked) + [t for t in glossary_keywords(glossary, scribe_language) if t not in ranked]
     )

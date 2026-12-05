@@ -36,6 +36,7 @@ class BaseTranslator(ABC):
         tone: str = "",
         commit: bool = False,
         source: str = "",
+        terms: str = "",
     ) -> str | None:
         """Return *text* translated into *language*, or None if translation failed.
 
@@ -53,6 +54,9 @@ class BaseTranslator(ABC):
                 it as fact rather than as a guess — a detector's guess here
                 would be worse than saying nothing, since the model reads the
                 text better than any detector we could put in front of it.
+            terms: Comma-separated glossary spellings in *language* that *text*
+                contains (already swapped in); the prompt asks to copy them
+                verbatim as fixed names.
         """
 
     @abstractmethod

@@ -114,6 +114,27 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.translator.translate.call_args.kwargs["keywords"], "Sean Gau")
 
+    async def test_translator_gets_glossary_spellings_the_line_contains_as_fixed_terms(self) -> None:
+        self.languages = ["en-US"]
+        self.keywords = ({"Damn True Festival": 5, "Sean Gau": 3}, ["Damn True Festival", "Sean Gau"])
+        glossary = [
+            {"zh-TW": "當真祭", "en-US": "Damn True Festival"},
+            {"zh-TW": "高聖", "en-US": "Sean Gau"},
+            {"zh-TW": "開放翻譯", "en-US": "OpenTransLive"},
+        ]
+        with patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)):
+            await self._run("歡迎來到當真祭 Sean Gau 說")
+        kwargs = self.translator.translate.call_args.kwargs
+        self.assertEqual(kwargs["text"], "歡迎來到Damn True Festival Sean Gau 說")
+        # Swapped-in and already-target spellings count; an absent one doesn't.
+        self.assertEqual(kwargs["terms"], "Damn True Festival, Sean Gau")
+        # A keyword listed as a fixed term isn't repeated in the keyword line.
+        self.assertEqual(kwargs["keywords"], "")
+
+        with patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)):
+            await self._run("一段沒有詞條的句子")
+        self.assertEqual(self.translator.translate.call_args.kwargs["terms"], "")
+
     async def _committed(self, language="de", context=None):
         return await ts.translate_committed_language(
             "room", "line", language, context or [], None

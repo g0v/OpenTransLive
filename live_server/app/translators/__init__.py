@@ -85,10 +85,11 @@ class _CompositeTranslator(BaseTranslator):
         tone: str = "",
         commit: bool = False,
         source: str = "",
+        terms: str = "",
     ) -> str:
         return await self._translate.translate(
             text, language, context, prev_translation, keywords, tone,
-            commit=commit, source=source,
+            commit=commit, source=source, terms=terms,
         )
 
     async def extract_keywords(

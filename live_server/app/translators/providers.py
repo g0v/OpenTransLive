@@ -287,6 +287,7 @@ class ChatCompletionTranslator(BaseTranslator):
         tone: str = "",
         commit: bool = False,
         source: str = "",
+        terms: str = "",
     ) -> str | None:
         tone_desc = _TONE_MAP.get(tone, tone) if tone else _TONE_MAP["fluent"]
         # Carries its own leading space, so an empty source leaves the Task line
@@ -296,11 +297,19 @@ class ChatCompletionTranslator(BaseTranslator):
             f"Keywords (spelling reference for terms in <translate_this>; never output this list): {keywords}\n"
             if keywords else ""
         )
+        terms_line = (
+            f"Fixed terms (names already in {language}; copy each exactly as written - "
+            f"never split, punctuate, or reword it; never output this list): {terms}\n"
+            if terms else ""
+        )
+        # A deployer's own models.toml may predate {terms}; str.format ignores
+        # the unused keyword, so the line just doesn't appear there.
         system_prompt = _TRANSLATE_PROMPT.format(
             language=language,
             source=source_clause,
             tone=tone_desc,
             keywords=keyword_line,
+            terms=terms_line,
             prev_translation=prev_translation or _NO_PREV,
         )
         if guidance := _LANGUAGE_GUIDANCE.get(language):

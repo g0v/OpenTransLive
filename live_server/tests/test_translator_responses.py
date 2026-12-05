@@ -67,6 +67,7 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
                 await self.translator.translate(
                     text="hello", language="English", context="", prev_translation="",
                     keywords=kwargs.get("keywords", ""), commit=commit,
+                    terms=kwargs.get("terms", ""),
                 )
         return chat.call_args.args[0]
 
@@ -91,6 +92,31 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
         without = (await self._body("translate", False, keywords=""))["messages"][0]["content"]
         self.assertNotIn("Keywords", without)
         self.assertIn("the keyword list.\n\nPrevious translation:", without)
+
+    async def test_translate_prompt_lists_fixed_terms_only_when_given(self) -> None:
+        prompt = (await self._body(
+            "translate", False, keywords="A", terms="Damn True Festival"
+        ))["messages"][0]["content"]
+        self.assertIn(
+            "never output this list): A\n"
+            "Fixed terms (names already in English; copy each exactly as written - never split, "
+            "punctuate, or reword it; never output this list): Damn True Festival\n"
+            "Previous translation:",
+            prompt,
+        )
+
+        without = (await self._body("translate", False))["messages"][0]["content"]
+        self.assertNotIn("Fixed terms", without)
+
+    async def test_translate_prompt_without_terms_placeholder_still_formats(self) -> None:
+        # A deployer's own models.toml may predate {terms}.
+        old_template = "To {language}{source}, {tone}.\n{keywords}Previous translation: {prev_translation}"
+        with patch("app.translators.providers._TRANSLATE_PROMPT", old_template):
+            prompt = (await self._body(
+                "translate", False, terms="Damn True Festival"
+            ))["messages"][0]["content"]
+        self.assertNotIn("Fixed terms", prompt)
+        self.assertIn("Previous translation:", prompt)
 
 
 if __name__ == "__main__":
