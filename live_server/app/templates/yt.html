@@ -849,7 +849,15 @@
       listen('transcription_update', handleTranscriptionUpdate);
       listen('segment_updated', function (event) {
         const data = JSON.parse(event.data);
-        if (!data?.segment || !replaceCommittedSegment(data.segment)) return;
+        if (!data?.segment) return;
+        if (!replaceCommittedSegment(data.segment)) {
+          // A missing line inside the loaded range means this buffer fell out of
+          // step; reconnect so segment_snapshot brings it back to server state.
+          const list = transcriptionsData.transcriptions;
+          const start = data.segment.start_time;
+          if (list.length && start > list[0].start_time && start < list[list.length - 1].start_time) scheduleReconnect();
+          return;
+        }
         populateLanguageSelect();
       });
       listen('segment_deleted', function (event) {
