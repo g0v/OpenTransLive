@@ -548,7 +548,7 @@ def apply_text_dictionary(text: str, mapping: dict[str, str]) -> str:
 GLOSSARY_MAX_ENTRIES = 500      # API cap; panel.html mirrors it to reject before POSTing
 GLOSSARY_MAX_LANGS = 20         # spellings per entry
 GLOSSARY_MAX_TERM_LEN = 200     # per language code and per spelling
-_GLOSSARY_KEYWORD_CAP = 30      # max glossary spellings added to the correction prompt
+_GLOSSARY_KEYWORD_CAP = 100     # max glossary spellings added to the correction prompt and STT keyterms
 
 # Shape of a BCP-47 code (en-US, zh-Hant-TW). Only applied to machine-generated
 # entries: hand-written and imported ones are the user's business, and a typo
@@ -676,6 +676,19 @@ def glossary_keywords(entries: list[dict[str, str]], source_language: str = "",
             if len(out) >= cap:
                 return out
     return out
+
+
+def with_glossary_keywords(keywords, entries: list[dict[str, str]], source_language: str = "") -> list[str]:
+    """`keywords` followed by the glossary spellings for `source_language` they
+    do not already hold.
+
+    Used for the corrector's keyword list and for STT keyterms. The providers cap
+    keyterms, so the keywords (pins) come first and glossary spellings fill what
+    room is left. `keywords` may come straight from stored JSON, so a non-list
+    counts as empty.
+    """
+    out = list(keywords) if isinstance(keywords, (list, tuple)) else []
+    return out + [t for t in glossary_keywords(entries, source_language) if t not in out]
 
 
 @lru_cache(maxsize=64)
@@ -952,9 +965,7 @@ async def translate_transcription(
     # Glossary spellings join only the corrector's keywords: the translator gets
     # the term swapped into its input and listed as a fixed term (translate_line),
     # so repeating the other languages' spellings there would just be noise.
-    correct_keywords = ', '.join(
-        list(ranked) + [t for t in glossary_keywords(glossary, scribe_language) if t not in ranked]
-    )
+    correct_keywords = ', '.join(with_glossary_keywords(list(ranked), glossary, scribe_language))
 
     translated_lists = {language: [] for language in languages}
     for transcription in cached_data.get("transcriptions", []):

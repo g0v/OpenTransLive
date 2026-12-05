@@ -493,17 +493,20 @@ async def _get_or_create_scribe_manager(session_id, *, force_new: bool = False) 
 
         from .translation_service import (get_session_scribe_language, get_session_partial_interval,
                                           get_session_stt_provider, get_keywords_and_locked,
-                                          get_session_languages)
+                                          get_session_languages, get_glossary, with_glossary_keywords)
         language_code = await get_session_scribe_language(redis_client, session_id)
         partial_interval = await get_session_partial_interval(session_id)
         provider = await get_session_stt_provider(redis_client, session_id)
-        # Only pinned keywords bias recognition: the unpinned ones are reranked and
-        # pruned automatically, and an operator should decide what the model is pushed toward.
+        # Only pinned keywords and glossary spellings bias recognition: the unpinned
+        # keywords are reranked and pruned automatically, and an operator should decide
+        # what the model is pushed toward.
         _, pinned_keywords = await get_keywords_and_locked(redis_client, session_id)
+        glossary = await get_glossary(redis_client, session_id)
         translate_languages = await get_session_languages(redis_client, session_id)
+        keyterms = with_glossary_keywords(pinned_keywords, glossary, language_code)
         manager = create_scribe_manager(provider, session_id, on_scribe_transcription, language_code=language_code,
                                         partial_interval=partial_interval, status_callback=_emit_scribe_status,
-                                        keyterms=pinned_keywords, translate_languages=translate_languages)
+                                        keyterms=keyterms, translate_languages=translate_languages)
         manager.yt_start_time = await get_youtube_start_time(session_id)
         active_scribe_managers[session_id] = manager
         asyncio.create_task(manager.start())
@@ -2687,7 +2690,8 @@ async def update_session_keywords_endpoint(request: Request, sid: str):
         raise HTTPException(status_code=400, detail="seeded must be a list")
     seeded = {kw.strip() for kw in seeded if isinstance(kw, str)}
 
-    from .translation_service import save_current_keywords, save_locked_keywords, get_keywords_and_locked, KEYWORD_SEED_SCORE
+    from .translation_service import (save_current_keywords, save_locked_keywords, get_keywords_and_locked,
+                                      get_glossary, with_glossary_keywords, KEYWORD_SEED_SCORE)
     existing_keywords, _ = await get_keywords_and_locked(redis_client, sid)
     # A seeded keyword starts above the transcript's AI extractions; any other new one at 1.
     keywords_dict = {
@@ -2704,7 +2708,8 @@ async def update_session_keywords_endpoint(request: Request, sid: str):
             await save_locked_keywords(redis_client, sid, locked_keywords)
             manager = active_scribe_managers.get(sid)
             if manager is not None:
-                manager.set_keyterms(locked_keywords)
+                glossary = await get_glossary(redis_client, sid)
+                manager.set_keyterms(with_glossary_keywords(locked_keywords, glossary, manager.language_code))
     await save_current_keywords(redis_client, sid, keywords_dict)
 
     result = {"keywords": list(keywords_dict.keys())}
@@ -2864,8 +2869,10 @@ async def update_session_glossary_endpoint(request: Request, sid: str):
         GLOSSARY_MAX_ENTRIES,
         GLOSSARY_MAX_LANGS,
         GLOSSARY_MAX_TERM_LEN,
+        get_keywords_and_locked,
         normalize_glossary,
         save_glossary,
+        with_glossary_keywords,
     )
     entries = normalize_glossary(body.get("glossary"))
     if len(entries) > GLOSSARY_MAX_ENTRIES:
@@ -2883,7 +2890,14 @@ async def update_session_glossary_endpoint(request: Request, sid: str):
                     detail=f"glossary entries too long (max {GLOSSARY_MAX_TERM_LEN} chars)",
                 )
 
-    await save_glossary(redis_client, sid, entries)
+    # Saved and handed to a live transcriber under the create lock, like pinned
+    # keywords: a manager being built either reads the saved glossary or is updated here.
+    async with _get_or_create_lock(_scribe_create_locks, sid):
+        await save_glossary(redis_client, sid, entries)
+        manager = active_scribe_managers.get(sid)
+        if manager is not None:
+            _, pinned_keywords = await get_keywords_and_locked(redis_client, sid)
+            manager.set_keyterms(with_glossary_keywords(pinned_keywords, entries, manager.language_code))
     await _emit_session_settings_update(sid, "glossary")
     return {"glossary": entries}
 
