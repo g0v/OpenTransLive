@@ -1737,7 +1737,7 @@
   let glossaryRevision = 0 // bumped by every local edit; a reload started earlier is stale
   let glossarySaving = Promise.resolve()
   let glossarySavesPending = 0
-  const GLOSSARY_MAX = 200
+  const GLOSSARY_MAX = 500 // mirrors translation_service.GLOSSARY_MAX_ENTRIES
   const GLOSSARY_MAX_TERM_LEN = 200 // mirrors translation_service.GLOSSARY_MAX_TERM_LEN
   // Index of the row being edited in place (-1 = none). Only one at a time; the
   // edit row itself holds the pending values, in its inputs.

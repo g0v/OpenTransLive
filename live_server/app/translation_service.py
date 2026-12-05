@@ -545,7 +545,7 @@ def apply_text_dictionary(text: str, mapping: dict[str, str]) -> str:
 # for a cross-language term (the English word is long gone by then), and running
 # both over the same string would double-apply (`str.replace` is not idempotent).
 
-GLOSSARY_MAX_ENTRIES = 200      # API cap; panel.html mirrors it to reject before POSTing
+GLOSSARY_MAX_ENTRIES = 500      # API cap; panel.html mirrors it to reject before POSTing
 GLOSSARY_MAX_LANGS = 20         # spellings per entry
 GLOSSARY_MAX_TERM_LEN = 200     # per language code and per spelling
 _GLOSSARY_KEYWORD_CAP = 30      # max glossary spellings added to the correction prompt
