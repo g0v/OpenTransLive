@@ -29,6 +29,7 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
         }
         for name, mock in patches.items():
             stack.enter_context(patch.object(ts, name, mock))
+        self.rerank = patches["rerank_keywords"]
 
     async def _run(self, text: str, partial: bool = False, cached: dict | None = None) -> dict:
         data = {"text": text, "partial": partial, "start_time": 1.0, "end_time": 2.0}
@@ -113,6 +114,18 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
             self.translator.correct.call_args.kwargs["keywords"], "OpenTransLive, Sean Gau, caption"
         )
         self.assertEqual(self.translator.translate.call_args.kwargs["keywords"], "Sean Gau")
+
+    async def test_extraction_reference_is_the_prompt_sized_top_with_pins(self) -> None:
+        scores = {f"kw{i}": 1000 - i for i in range(100)}
+        scores["Pinned"] = -5
+        self.keywords = (scores, ["Pinned"])
+
+        await self._run("a committed line")
+
+        reference = self.rerank.call_args.args[2]
+        self.assertEqual(len(reference), ts._KEYWORD_PROMPT_CAP)
+        self.assertIn("Pinned", reference)
+        self.assertEqual(list(reference)[1:], [f"kw{i}" for i in range(ts._KEYWORD_PROMPT_CAP - 1)])
 
     async def test_translator_gets_glossary_spellings_the_line_contains_as_fixed_terms(self) -> None:
         self.languages = ["en-US"]

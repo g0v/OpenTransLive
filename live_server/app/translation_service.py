@@ -34,7 +34,10 @@ def _normalize_chinese_output(text: str, language: str) -> str:
     return text
 
 _KEYWORD_PROMPT_CAP = 30  # pinned plus best-scored unpinned keywords sent to prompts (pins never capped)
-_KEYWORD_STORE_CAP = _KEYWORD_PROMPT_CAP * 2  # kept in Redis; headroom so low-frequency words can climb back
+# Kept in Redis after each rerank (pins are never dropped). Only the top
+# _KEYWORD_PROMPT_CAP reach any prompt, so the rest is a cheap reserve
+# low-frequency words can climb back from.
+_KEYWORD_STORE_CAP = 150
 # Score of a keyword the panel adds from reference text: rerank decays an
 # unmentioned unpinned keyword by 1 per commit while transcript extractions
 # start at 1, so from here it outranks them for about this many lines.
@@ -1056,8 +1059,10 @@ async def translate_transcription(
         translated[SOURCE_LANGUAGE] = result["corrected"]
 
     if not partial and not authoritative_correction:
+        # Only the prompt-sized top of the list is extraction reference, so its
+        # prompt does not grow with the stored list.
         asyncio.create_task(
-            rerank_keywords(redis_client, session_id, current_keywords, result["corrected"], provider)
+            rerank_keywords(redis_client, session_id, ranked, result["corrected"], provider)
         )
 
     result["translated"] = translated

@@ -116,6 +116,21 @@ class AutoKeywordsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["Steady"], 4)
         self.assertEqual(saved["Fresh"], 0)
 
+    async def test_rerank_keeps_up_to_150_keywords_and_every_pin(self) -> None:
+        redis_store = _RedisStore()
+        scores = {f"kw{i}": 1000 - i for i in range(200)}
+        scores["Pinned"] = -5
+        redis_store.data["keywords:room-1"] = json.dumps(scores)
+        redis_store.data["locked_keywords:room-1"] = json.dumps(["Pinned"])
+
+        await ts.rerank_keywords(redis_store, "room-1", None, "nothing relevant", extract=False)
+
+        saved = json.loads(redis_store.data["keywords:room-1"])
+        self.assertEqual(len(saved), 150)
+        self.assertIn("Pinned", saved)
+        self.assertIn("kw148", saved)
+        self.assertNotIn("kw149", saved)
+
     async def test_endpoints_validate_and_persist(self) -> None:
         redis_store = _RedisStore()
         require_owner = AsyncMock()
