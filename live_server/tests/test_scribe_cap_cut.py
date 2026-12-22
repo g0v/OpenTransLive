@@ -57,6 +57,7 @@ class CapCutAndJoinTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         for name, value in (
             ("_MAX_PARTIAL_TOKENS", 20),
+            ("_SENTENCE_CUT_SECS", 12.0),
             ("_MAX_SEGMENT_SECS", 25.0),
             ("_MIN_COMMIT_WORDS", 6),
             ("_COMMIT_TIMEOUT_SECS", 0.05),
@@ -154,6 +155,106 @@ class CapCutAndJoinTest(unittest.IsolatedAsyncioTestCase):
         await self.m.handle_transcript(runaway, True)
         self.assertFalse(self.m._cap_wait)
         self.assertTrue(self.m.should_commit)
+
+    async def test_sentence_cut_ignores_commas_and_tentative_end_then_cuts(self) -> None:
+        p1 = "第一段話"
+        await self.m.handle_transcript(p1, True)
+        self.assertIsNone(self.m._cap_wait)
+
+        self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=13)
+        p2 = p1 + "正在講"
+        await self.m.handle_transcript(p2, True)
+        self.assertEqual(self.m._cap_wait, "sentence")
+
+        # Comma with trailing text does not cut in sentence mode.
+        p3 = p2 + "，接下來"
+        await self.m.handle_transcript(p3, True)
+        self.assertEqual([t for t in self.out if not t["partial"]], [])
+        self.assertEqual(self.m._cap_wait, "sentence")
+
+        # Tentative trailing sentence-end punctuation with no text after it does not cut.
+        p4 = p3 + "結束。"
+        await self.m.handle_transcript(p4, True)
+        self.assertEqual([t for t in self.out if not t["partial"]], [])
+        self.assertEqual(self.m._cap_wait, "sentence")
+
+        # Once text follows the period, commit through it and keep the tail open.
+        p5 = p4 + "第二段開始"
+        await self.m.handle_transcript(p5, True)
+        commits = [t["text"] for t in self.out if not t["partial"]]
+        self.assertEqual(commits, [p4])
+        self.assertTrue(self.out[-1]["partial"])
+        self.assertEqual(self.out[-1]["text"], "第二段開始")
+        self.assertIsNone(self.m._cap_wait)
+
+    async def test_sentence_cut_english_ignores_comma_ellipsis_and_trailing_period(self) -> None:
+        with patch.object(scribe_manager, "_MAX_PARTIAL_TOKENS", 100):
+            await self.m.handle_transcript("First part", True)
+            self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=13)
+            await self.m.handle_transcript("First part continues", True)
+            self.assertEqual(self.m._cap_wait, "sentence")
+
+            for text in (
+                "First part continues, still going",
+                "First part continues, still going... wait",
+                "First part continues, still going... wait.",
+            ):
+                await self.m.handle_transcript(text, True)
+                self.assertEqual([t for t in self.out if not t["partial"]], [])
+
+            await self.m.handle_transcript(
+                "First part continues, still going... wait. Next",
+                True,
+            )
+            commits = [t["text"] for t in self.out if not t["partial"]]
+            self.assertEqual(commits, ["First part continues, still going... wait."])
+            self.assertTrue(self.out[-1]["partial"])
+            self.assertEqual(self.out[-1]["text"], "Next")
+            self.assertIsNone(self.m._cap_wait)
+
+    async def test_cap_wait_upgrades_from_sentence_to_clause_at_max_segment_secs(self) -> None:
+        with patch.object(scribe_manager, "_MAX_PARTIAL_TOKENS", 100):
+            await self.m.handle_transcript("一開始", True)
+            self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=13)
+            await self.m.handle_transcript("一開始先說明，再繼續", True)
+            self.assertEqual(self.m._cap_wait, "sentence")
+            self.assertEqual([t for t in self.out if not t["partial"]], [])
+
+            # Crossing MAX_SEGMENT_SECS upgrades "sentence" -> "clause" and marks
+            # the latest clause end so the cut happens at the next comma.
+            self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=26)
+            await self.m.handle_transcript("一開始先說明，再繼續補充", True)
+            self.assertEqual(self.m._cap_wait, "clause")
+            self.assertEqual([t for t in self.out if not t["partial"]], [])
+
+            await self.m.handle_transcript("一開始先說明，再繼續補充，換下題", True)
+            commits = [t["text"] for t in self.out if not t["partial"]]
+            self.assertEqual(commits, ["一開始先說明，再繼續補充"])
+            self.assertTrue(self.out[-1]["partial"])
+            self.assertEqual(self.out[-1]["text"], "換下題")
+            self.assertIsNone(self.m._cap_wait)
+
+    async def test_tentative_period_when_crossing_sentence_cut_secs_cuts_on_next_text(self) -> None:
+        await self.m.handle_transcript("第一句", True)
+        self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=13)
+        await self.m.handle_transcript("第一句話結束。", True)
+        self.assertEqual(self.m._cap_wait, "sentence")
+        self.assertEqual([t for t in self.out if not t["partial"]], [])
+
+        await self.m.handle_transcript("第一句話結束。第二句", True)
+        commits = [t["text"] for t in self.out if not t["partial"]]
+        self.assertEqual(commits, ["第一句話結束。"])
+        self.assertTrue(self.out[-1]["partial"])
+        self.assertEqual(self.out[-1]["text"], "第二句")
+        self.assertIsNone(self.m._cap_wait)
+
+    async def test_sentence_cut_secs_zero_disables_sentence_cut(self) -> None:
+        with patch.object(scribe_manager, "_SENTENCE_CUT_SECS", 0.0):
+            await self.m.handle_transcript("第一句", True)
+            self.m.seg_start_time = datetime.now(timezone.utc) - timedelta(seconds=15)
+            await self.m.handle_transcript("第一句話結束。第二句", True)
+            self.assertIsNone(self.m._cap_wait)
+            self.assertEqual([t for t in self.out if not t["partial"]], [])
 
 
 if __name__ == "__main__":

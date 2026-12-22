@@ -37,6 +37,8 @@ _DEFAULT_RETRIES = 3
 # A grounded glossary lookup runs web searches before answering, so it needs far
 # longer than the shared client's 10s hot-path budget.
 _GLOSSARY_TIMEOUT = 60.0
+# Trailing characters of prior translated lines sent as <context>.
+_TRANSLATE_CONTEXT_CHARS = 300
 
 # Prompts and per-provider model settings live in app/secret/models.toml so
 # they can be tuned without editing code. Deployers may drop in their own
@@ -323,7 +325,7 @@ class ChatCompletionTranslator(BaseTranslator):
                 },
                 {
                     "role": "user",
-                    "content": f"<context>{context[-50:]}</context>\n<translate_this>\n{text}\n</translate_this>",
+                    "content": f"<context>{context[-_TRANSLATE_CONTEXT_CHARS:]}</context>\n<translate_this>\n{text}\n</translate_this>",
                 },
             ],
         }

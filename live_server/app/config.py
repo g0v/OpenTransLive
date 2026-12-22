@@ -136,7 +136,7 @@ for _key in ("RECONNECT_BASE_DELAY_SECS", "RECONNECT_MAX_DELAY_SECS"):
             f"scribe_settings.{_key} must be a finite number greater than zero"
         )
 
-for _key in ("PARTIAL_MIN_WORDS", "MAX_SEGMENT_SECS"):
+for _key in ("PARTIAL_MIN_WORDS", "SENTENCE_CUT_SECS", "MAX_SEGMENT_SECS"):
     _value = SCRIBE_SETTINGS[_key]
     if (
         isinstance(_value, bool)

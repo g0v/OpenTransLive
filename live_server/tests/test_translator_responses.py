@@ -65,8 +65,8 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
                 )
             else:
                 await self.translator.translate(
-                    text="hello", language="English", context="", prev_translation="",
-                    keywords=kwargs.get("keywords", ""), commit=commit,
+                    text="hello", language="English", context=kwargs.get("context", ""),
+                    prev_translation="", keywords=kwargs.get("keywords", ""), commit=commit,
                     terms=kwargs.get("terms", ""),
                 )
         return chat.call_args.args[0]
@@ -107,6 +107,15 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
 
         without = (await self._body("translate", False))["messages"][0]["content"]
         self.assertNotIn("Fixed terms", without)
+
+    async def test_translate_context_keeps_up_to_limit_trailing_chars(self) -> None:
+        medium = "".join(str(i % 10) for i in range(200))
+        medium_user = (await self._body("translate", False, context=medium))["messages"][1]["content"]
+        self.assertIn(f"<context>{medium}</context>", medium_user)
+
+        long_ctx = "".join(chr(ord("a") + (i % 26)) for i in range(500))
+        long_user = (await self._body("translate", False, context=long_ctx))["messages"][1]["content"]
+        self.assertIn(f"<context>{long_ctx[-300:]}</context>", long_user)
 
 
 if __name__ == "__main__":

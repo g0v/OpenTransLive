@@ -58,6 +58,7 @@ _IDLE_TIMEOUT_SECS = SCRIBE_SETTINGS["IDLE_TIMEOUT_SECS"]
 _IDLE_CHECK_INTERVAL = SCRIBE_SETTINGS["IDLE_CHECK_INTERVAL_SECS"]
 _MAX_SESSION_SECS = SCRIBE_SETTINGS["MAX_SESSION_SECS"]
 _MAX_PARTIAL_TOKENS = SCRIBE_SETTINGS["MAX_PARTIAL_TOKENS"]
+_SENTENCE_CUT_SECS = SCRIBE_SETTINGS["SENTENCE_CUT_SECS"]
 _MAX_SEGMENT_SECS = SCRIBE_SETTINGS["MAX_SEGMENT_SECS"]
 _MIN_COMMIT_WORDS = SCRIBE_SETTINGS["MIN_COMMIT_WORDS"]
 _COMMIT_TIMEOUT_SECS = SCRIBE_SETTINGS["COMMIT_TIMEOUT_SECS"]
@@ -290,27 +291,36 @@ def _join_text(a: str, b: str) -> str:
     return a + " " + b
 
 
-_CLAUSE_END_CHARS = frozenset("。！？!?，、；")
+_SENTENCE_END_CHARS = frozenset("。！？!?")
+_CLAUSE_ONLY_CHARS = frozenset("，、；")
 
 
-def _clause_ends(s: str) -> list[tuple[int, int]]:
-    """Return (char_offset_after, match_key_len_before) for each sentence/clause end."""
-    ends: list[tuple[int, int]] = []
+def _clause_ends(s: str) -> list[tuple[int, int, bool]]:
+    """Return (char_offset_after, match_key_len_before, is_sentence_end) for each
+    sentence or clause end that already has spoken text after it."""
+    last_word = -1
+    for i in range(len(s) - 1, -1, -1):
+        if not s[i].isspace() and not _is_punct(s[i]):
+            last_word = i
+            break
+    if last_word < 0:
+        return []
+    ends: list[tuple[int, int, bool]] = []
     key = 0
-    n = len(s)
     for i, ch in enumerate(s):
+        if i >= last_word:
+            break
         if not ch.isspace() and not _is_punct(ch):
             key += 1
             continue
         prev = s[i - 1] if i > 0 else ""
-        nxt = s[i + 1] if i + 1 < n else ""
-        spaced = not nxt or nxt.isspace()
-        if (
-            ch in _CLAUSE_END_CHARS
+        spaced = s[i + 1].isspace()
+        is_sentence = (
+            ch in _SENTENCE_END_CHARS
             or (ch == "." and prev != "." and spaced)
-            or (ch in (",", ";") and spaced)
-        ):
-            ends.append((i + 1, key))
+        )
+        if is_sentence or ch in _CLAUSE_ONLY_CHARS or (ch in (",", ";") and spaced):
+            ends.append((i + 1, key, is_sentence))
     return ends
 
 
@@ -319,7 +329,7 @@ def _last_clause_end_mark(s: str) -> tuple[int, str | None]:
     ends = _clause_ends(s)
     if not ends:
         return 0, None
-    at, key_pos = ends[-1]
+    at, key_pos, _ = ends[-1]
     matched = _match_key(s[:at])
     if matched is None:
         return key_pos, None
@@ -428,7 +438,7 @@ class ScribeSessionManager:
         # current turn that fallback already committed (stripped from what follows).
         self._force_wait_task: asyncio.Task | None = None
         self._forced_key: str | None = None
-        self._cap_wait = False
+        self._cap_wait: str | None = None
         self._cap_mark = 0
         self._cap_mark_key: str | None = None
         # Audio chunks that entered and left the queue (sent, dropped or drained), so
@@ -652,7 +662,7 @@ class ScribeSessionManager:
             )
 
     def _clear_cap_wait(self) -> None:
-        self._cap_wait = False
+        self._cap_wait = None
         self._cap_mark = 0
         self._cap_mark_key = None
 
@@ -841,13 +851,14 @@ class ScribeSessionManager:
                 pos = _prefix_or_anchor_end(matched[0], self._cap_mark_key)
                 if pos > 0:
                     mark = pos
-                    for _, key_pos in ends:
+                    for _, key_pos, _ in ends:
                         if key_pos >= pos:
                             mark = key_pos
                             break
+        sentence_only = self._cap_wait == "sentence"
         cut_at = 0
-        for at, key_pos in ends:
-            if key_pos > mark:
+        for at, key_pos, is_sentence in ends:
+            if key_pos > mark and (not sentence_only or is_sentence):
                 cut_at = at
                 break
         if cut_at == 0:
@@ -857,8 +868,9 @@ class ScribeSessionManager:
             return False
         head = clean_transcript(_join_text(self.pending_commit_text, transcript[:cut_at]))
         tail = _tidy_transcript(transcript[cut_at:])
+        kind = "sentence" if sentence_only else "clause"
         logger.info(
-            f"Cap cut at next clause end for {self.session_id}: "
+            f"Cap cut at next {kind} end for {self.session_id}: "
             f"committed={head!r}, open={tail!r}"
         )
         self.callback(self.session_id, self._build_transcription(head, False, now))
@@ -1001,23 +1013,25 @@ class ScribeSessionManager:
                 # closes out below regardless of size. Wait for the next clause end its
                 # partials show instead of asking the provider to split mid-word.
                 tokens = len(encoding.encode(combined_text))
-                over_age = (
-                    _MAX_SEGMENT_SECS > 0
-                    and (now - self.seg_start_time).total_seconds() >= _MAX_SEGMENT_SECS
+                age = (now - self.seg_start_time).total_seconds()
+                over_age = _MAX_SEGMENT_SECS > 0 and age >= _MAX_SEGMENT_SECS
+                over_sentence_age = _SENTENCE_CUT_SECS > 0 and age >= _SENTENCE_CUT_SECS
+                new_wait = (
+                    "clause" if (tokens > _MAX_PARTIAL_TOKENS or over_age)
+                    else ("sentence" if over_sentence_age else None)
                 )
-                if not self._cap_wait and (tokens > _MAX_PARTIAL_TOKENS or over_age):
-                    self._cap_wait = True
+                if (new_wait == "clause" and self._cap_wait != "clause") or (
+                    new_wait == "sentence" and self._cap_wait is None
+                ):
+                    self._cap_wait = new_wait
                     if partial:
                         self._cap_mark, self._cap_mark_key = _last_clause_end_mark(transcript)
                     else:
                         self._cap_mark = 0
                         self._cap_mark_key = None
-                elif self._cap_wait and partial and (
+                elif self._cap_wait == "clause" and partial and (
                     tokens >= _MAX_PARTIAL_TOKENS * 2
-                    or (
-                        _MAX_SEGMENT_SECS > 0
-                        and (now - self.seg_start_time).total_seconds() >= _MAX_SEGMENT_SECS * 1.5
-                    )
+                    or (_MAX_SEGMENT_SECS > 0 and age >= _MAX_SEGMENT_SECS * 1.5)
                 ):
                     # Hard-cut fallback when unpunctuated speech never offers a clause boundary.
                     self._clear_cap_wait()
