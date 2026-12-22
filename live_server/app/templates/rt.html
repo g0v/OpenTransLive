@@ -134,10 +134,12 @@
     </div>
   </div>
 
-  <div id="viewer-empty" class="viewer-empty pointer-events-none absolute inset-[40px_0_32px] z-[2] flex flex-col items-center justify-center gap-2 p-8 text-center text-[var(--rt-muted)] max-md:inset-[36px_0_32px]" role="status">
-    <iconify-icon icon="ph:closed-captioning" width="24" height="24" class="mb-1 text-[var(--rt-accent)]" aria-hidden="true"></iconify-icon>
-    <strong class="text-[0.95rem] font-bold text-[var(--rt-text)]">Waiting for transcript</strong>
-    <span class="max-w-[28ch] text-[0.78rem]">New speech will appear here automatically.</span>
+  <div id="viewer-empty" class="viewer-empty pointer-events-none absolute inset-[40px_0_32px] z-[2] flex flex-col items-center justify-center gap-3 bg-[var(--rt-canvas)] p-8 text-center text-[var(--rt-muted)] max-md:inset-[36px_0_32px]" role="status">
+    <img id="viewer-empty-qr" class="rounded-xl border border-[var(--rt-border)] bg-white p-2 shadow-sm" src="" alt="QR code to open this transcript" />
+    <div class="flex flex-col items-center gap-1">
+      <strong class="text-[1.05rem] font-bold text-[var(--rt-text)]">Scan for captions on your phone</strong>
+      <span class="max-w-[32ch] text-[0.82rem]">Waiting for transcript — new speech will appear here automatically.</span>
+    </div>
   </div>
   {% if owner_login %}
   <!-- Shown once to a signed-out visitor sent here from a shared panel link. -->
@@ -289,6 +291,16 @@
     /* --grid-row-h is set (in px) only when rows are pinned to a fixed height;
        otherwise rows split the container evenly. */
     grid-template-rows: repeat(var(--grid-rows, 1), var(--grid-row-h, 1fr));
+  }
+
+  #viewer-empty.hidden {
+    display: none;
+  }
+
+  #viewer-empty-qr {
+    width: min(18rem, 42vmin);
+    height: min(18rem, 42vmin);
+    image-rendering: pixelated;
   }
 
   #app-root.viewer-embed :is(#top-bar, .viewer-footer, .grid-lang-label, #viewer-empty, #owner-login-notice, .speak-btn) {
@@ -1527,12 +1539,34 @@
     maybeAutoOpenLangModal(languageOrder);
   }
 
+  function renderEmptyStateQr() {
+    const appRoot = document.getElementById('app-root');
+    if (appRoot && appRoot.classList.contains('viewer-embed')) return;
+    const img = document.getElementById('viewer-empty-qr');
+    if (!img || !window.uqr || img.getAttribute('src')) return;
+    // Bare viewer URL: each audience member picks their own language/theme.
+    img.src = window.uqr.renderQrPngDataUrl(window.location.origin + window.location.pathname, { scale: 8, border: 2 });
+  }
+
+  function hasVisibleContent() {
+    const visible = getVisibleOrderedLanguages();
+    if (visible.length === 0) return false;
+    const list = (transcriptionsData.transcriptions || []).slice(-MAX_HISTORY);
+    const partial = translatedOf(transcriptionsData?.partial);
+    return visible.some(lang => {
+      if (partial && partial[lang]) return true;
+      return list.some(seg => {
+        const tr = translatedOf(seg);
+        return !!(tr && lang in tr);
+      });
+    });
+  }
+
   function refreshView() {
     if (combineActive) { refreshCombineView(); return; }
-    document.getElementById('viewer-empty').classList.toggle(
-      'hidden',
-      getVisibleOrderedLanguages().length > 0
-    );
+    const hasContent = hasVisibleContent();
+    if (!hasContent) renderEmptyStateQr();
+    document.getElementById('viewer-empty').classList.toggle('hidden', hasContent);
     if (currentLayout === 'single') refreshSingleView();
     else refreshGridView();
   }
