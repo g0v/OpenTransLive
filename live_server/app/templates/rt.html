@@ -766,7 +766,6 @@
   let currentLayout = 'grid';
   let currentTheme = 'light';
   let currentFontSizeRem = 1.25;
-  const renderedText = new Map();
   let languageOrder = [];
   let urlShowList = null;        // null = unconstrained; array = ordered codes from URL
   let hiddenLanguages = new Set();
@@ -873,17 +872,24 @@
     const cropped = (transcriptionsData.transcriptions || []).slice(-MAX_HISTORY);
     const historyItems = [];
     let lastText = '';
+    let lastStartTime = null;
     for (let i = 0; i < cropped.length; i++) {
       const translated = translatedOf(cropped[i]);
       if (!translated || !(lang in translated)) continue;
       const raw = translated[lang];
       const text = raw ? applyLangDict(lang, raw) : TRANSLATION_GAP;
-      if (i === cropped.length - 1) lastText = withSegmentJoiner(text);
-      else historyItems.push(text);
+      if (i === cropped.length - 1) {
+        lastText = withSegmentJoiner(text);
+        lastStartTime = cropped[i].start_time ?? null;
+      } else {
+        historyItems.push(text);
+      }
     }
-    const partial = translatedOf(transcriptionsData?.partial);
+    const partialSeg = transcriptionsData?.partial;
+    const partial = translatedOf(partialSeg);
     const partialText = partial ? withSegmentJoiner(applyLangDict(lang, partial[lang] || '')) : '';
-    return { historyItems, lastText, partialText };
+    const partialStartTime = partialText ? (partialSeg?.start_time ?? null) : null;
+    return { historyItems, lastText, lastStartTime, partialText, partialStartTime };
   }
 
   function applyFontSize(rem) {
@@ -924,7 +930,13 @@
   // Fade highlight toggle                                               //
   // ------------------------------------------------------------------ //
   function applyFade(enabled) {
-    document.getElementById('app-root').classList.toggle('fade-off', !enabled);
+    const appRoot = document.getElementById('app-root');
+    if (enabled && appRoot.classList.contains('fade-off')) {
+      appRoot.querySelectorAll('.new-text, .new-text-commit').forEach((el) => {
+        el.classList.remove('new-text', 'new-text-commit');
+      });
+    }
+    appRoot.classList.toggle('fade-off', !enabled);
     const fadeButton = document.getElementById('fade-toggle');
     fadeButton.classList.toggle('active', enabled);
     fadeButton.setAttribute('aria-pressed', enabled ? 'true' : 'false');
@@ -1152,25 +1164,20 @@
       return;
     }
     if (box.dataset.language !== combineLanguage) {
-      box.innerHTML = '';
+      box.replaceChildren();
       box.dataset.language = combineLanguage;
-      renderedText.delete('combine:' + combineLanguage);
       const { card, btn } = makeLanguageCard(combineLanguage);
       box.appendChild(card);
       box.appendChild(btn);
     }
-    const { historyItems, lastText, partialText } = buildLanguageText(combineLanguage);
     const card = box.querySelector('.language-card');
-    updateContent(card.children[0], 'combine:' + combineLanguage, historyItems, lastText, partialText, card);
+    updateContent(card.children[0], buildLanguageText(combineLanguage), card);
   }
 
   function resetCombineCaptions() {
     const box = document.getElementById('combine-captions');
-    box.innerHTML = '';
+    box.replaceChildren();
     delete box.dataset.language;
-    for (const k of renderedText.keys()) {
-      if (k.startsWith('combine:')) renderedText.delete(k);
-    }
   }
 
   // Re-render from scratch and jump to the bottom (same idiom as applyVisibilityChange).
@@ -1289,9 +1296,6 @@
       if (!present.has(l)) {
         languageOrder = languageOrder.filter(x => x !== l);
         hiddenLanguages.delete(l);
-        renderedText.delete('grid:' + l);
-        renderedText.delete('single:' + l);
-        renderedText.delete('combine:' + l);
         changed = true;
       }
     }
@@ -1332,15 +1336,11 @@
       }
       // Reset single-view DOM so it rebuilds for the new visible language.
       const dataContent = document.getElementById('single-content');
-      dataContent.innerHTML = '';
+      dataContent.replaceChildren();
       delete dataContent.dataset.language;
-      for (const k of renderedText.keys()) {
-        if (k.startsWith('single:')) renderedText.delete(k);
-      }
     }
     // Grid container may have stale children for languages that became hidden.
-    document.getElementById('grid-content').innerHTML = '';
-    languageOrder.forEach(l => renderedText.delete('grid:' + l));
+    document.getElementById('grid-content').replaceChildren();
     initialized = false;
     refreshView();
     setTimeout(() => { initialized = true; }, 100);
@@ -1657,11 +1657,176 @@
     };
   }
 
-  function updateContent(container, key, historyItems, lastText, partialText, scrollParent) {
+  function findLongestCommonSubstring(a, aStart, b, bStart) {
+    const m = a.length - aStart;
+    const n = b.length - bStart;
+    if (m <= 0 || n <= 0 || m * n > 250000) return { aPos: aStart, bPos: bStart, len: 0 };
+    const dp = new Int32Array(n + 1);
+    let bestLen = 0;
+    let bestAEnd = aStart;
+    let bestBEnd = bStart;
+    for (let i = 1; i <= m; i++) {
+      const ch = a[aStart + i - 1];
+      for (let j = n; j >= 1; j--) {
+        if (ch === b[bStart + j - 1]) {
+          const v = dp[j - 1] + 1;
+          dp[j] = v;
+          if (v > bestLen) {
+            bestLen = v;
+            bestAEnd = aStart + i;
+            bestBEnd = bStart + j;
+          }
+        } else {
+          dp[j] = 0;
+        }
+      }
+    }
+    return { aPos: bestAEnd - bestLen, bPos: bestBEnd - bestLen, len: bestLen };
+  }
+
+  // Compute UTF-16 edits from oldStr to newStr on Unicode code point boundaries
+  // (never splitting surrogate pairs). Keeps the common prefix untouched, and
+  // preserves the longest common substring after the prefix when it covers a
+  // strict majority of the remaining old text.
+  function diffSegmentEdits(oldStr, newStr) {
+    const oldCP = Array.from(oldStr);
+    const newCP = Array.from(newStr);
+
+    const oldUtf16 = new Int32Array(oldCP.length + 1);
+    for (let i = 0; i < oldCP.length; i++) {
+      oldUtf16[i + 1] = oldUtf16[i] + oldCP[i].length;
+    }
+
+    let prefixLen = 0;
+    const minLen = Math.min(oldCP.length, newCP.length);
+    while (prefixLen < minLen && oldCP[prefixLen] === newCP[prefixLen]) prefixLen++;
+
+    const oldRemLen = oldCP.length - prefixLen;
+    const lcs = findLongestCommonSubstring(oldCP, prefixLen, newCP, prefixLen);
+    if (lcs.len >= 2 && lcs.len * 2 > oldRemLen) {
+      const edits = [];
+      const beforeNewText = newCP.slice(prefixLen, lcs.bPos).join('');
+      if (lcs.aPos > prefixLen || beforeNewText) {
+        edits.push({ start: oldUtf16[prefixLen], end: oldUtf16[lcs.aPos], insertText: beforeNewText });
+      }
+      const afterOldStart = lcs.aPos + lcs.len;
+      const afterNewText = newCP.slice(lcs.bPos + lcs.len).join('');
+      if (oldCP.length > afterOldStart || afterNewText) {
+        edits.push({ start: oldUtf16[afterOldStart], end: oldUtf16[oldCP.length], insertText: afterNewText });
+      }
+      return edits;
+    }
+
+    return [{
+      start: oldUtf16[prefixLen],
+      end: oldUtf16[oldCP.length],
+      insertText: newCP.slice(prefixLen).join(''),
+    }];
+  }
+
+  function makeSpan(text, cls) {
+    if (!text) return null;
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = text;
+    return span;
+  }
+
+  // Patch UTF-16 range [start, end) inside rootEl in place without detaching
+  // untouched spans, so in-flight CSS highlight animations continue uninterrupted.
+  // Invariant: every direct child of rootEl is a <span> containing one Text node.
+  function patchRange(rootEl, start, end, insertText, highlightClass) {
+    const newNode = makeSpan(insertText, highlightClass);
+    if (start === end && !newNode) return;
+
+    let offset = 0;
+    let insertBeforeNode = null;
+    for (const child of Array.from(rootEl.childNodes)) {
+      const textNode = child.firstChild;
+      const childLen = textNode ? textNode.length : 0;
+      if (childLen === 0) { child.remove(); continue; }
+      const cStart = offset;
+      const cEnd = offset + childLen;
+      offset = cEnd;
+
+      if (cEnd <= start) continue;
+      if (cStart >= end) { insertBeforeNode = child; break; }
+      if (cStart >= start && cEnd <= end) { child.remove(); continue; }
+
+      if (cStart < start && cEnd > end) {
+        const localStart = start - cStart;
+        const localEnd = end - cStart;
+        if (!newNode) {
+          textNode.deleteData(localStart, localEnd - localStart);
+        } else if (localStart >= childLen - localEnd) {
+          const rightNode = makeSpan(textNode.substringData(localEnd, childLen - localEnd));
+          textNode.deleteData(localStart, childLen - localStart);
+          rootEl.insertBefore(rightNode, child.nextSibling);
+          insertBeforeNode = rightNode;
+        } else {
+          const leftNode = makeSpan(textNode.substringData(0, localStart));
+          textNode.deleteData(0, localEnd);
+          rootEl.insertBefore(leftNode, child);
+          insertBeforeNode = child;
+        }
+        break;
+      }
+
+      if (cStart < start) {
+        textNode.deleteData(start - cStart, childLen - (start - cStart));
+      } else {
+        textNode.deleteData(0, end - cStart);
+        insertBeforeNode = child;
+        break;
+      }
+    }
+
+    if (newNode) rootEl.insertBefore(newNode, insertBeforeNode);
+  }
+
+  function patchSegmentElement(el, oldText, newText, highlightClass) {
+    if (oldText === newText) return;
+    if (!oldText || el.textContent !== oldText) {
+      el.replaceChildren();
+      const node = makeSpan(newText, highlightClass);
+      if (node) el.appendChild(node);
+      return;
+    }
+    const edits = diffSegmentEdits(oldText, newText);
+    for (let i = edits.length - 1; i >= 0; i--) {
+      patchRange(el, edits[i].start, edits[i].end, edits[i].insertText, highlightClass);
+    }
+  }
+
+  function syncSegmentSlot(el, prevText, prevStartTime, nextText, nextStartTime, highlightClass) {
+    if (!nextText) {
+      if (!prevText) return false;
+      el.replaceChildren();
+      return true;
+    }
+    if (nextStartTime !== null && nextStartTime === prevStartTime) {
+      if (prevText === nextText) return false;
+      patchSegmentElement(el, prevText, nextText, highlightClass);
+      return true;
+    }
+    if (prevText === nextText && nextStartTime === prevStartTime) return false;
+    el.replaceChildren();
+    patchSegmentElement(el, '', nextText, highlightClass);
+    return true;
+  }
+
+  function updateContent(container, { historyItems, lastText, lastStartTime, partialText, partialStartTime }, scrollParent) {
     const historyEl = container.children[0];
-    const lastEl = container.children[1];
-    const partialEl = container.children[2];
+    let lastEl = container.children[1];
+    let partialEl = container.children[2];
     const scroller = scrollParent || container;
+
+    const prev = container._renderState || {
+      lastStartTime: null,
+      lastText: '',
+      partialStartTime: null,
+      partialText: '',
+    };
 
     // Snapshot scroll state BEFORE any DOM change so the final scrollTop
     // adjustment is relative to the pre-update position. All DOM edits
@@ -1676,23 +1841,42 @@
 
     applyLeadingPad(historyEl, sync.removedFromStartLeft);
 
-    if (lastEl.textContent !== lastText) {
-      lastEl.textContent = lastText;
-      lastEl.classList.remove('new-text-commit');
-      void lastEl.offsetWidth;
-      if (lastText) lastEl.classList.add('new-text-commit');
+    let prevLastStart = prev.lastStartTime;
+    let prevLastText = prev.lastText;
+    let prevPartialStart = prev.partialStartTime;
+    let prevPartialText = prev.partialText;
+
+    // Promote the live partial span in place to lastEl when the same segment
+    // moves to last (on commit or provisional park), preserving ongoing fades.
+    if (lastStartTime !== null && lastStartTime !== prevLastStart && lastStartTime === prevPartialStart) {
+      lastEl.remove();
+      partialEl.classList.remove('partial-text');
+      lastEl = partialEl;
+
+      partialEl = document.createElement('span');
+      partialEl.className = 'partial-text';
+      container.appendChild(partialEl);
+
+      prevLastStart = prevPartialStart;
+      prevLastText = prevPartialText;
+      prevPartialStart = null;
+      prevPartialText = '';
       changed = true;
     }
 
-    const prevPartial = renderedText.get(key) || '';
-    if (prevPartial !== partialText) {
-      partialEl.textContent = partialText;
-      partialEl.classList.remove('new-text');
-      void partialEl.offsetWidth;
-      if (partialText) partialEl.classList.add('new-text');
-      renderedText.set(key, partialText);
+    if (syncSegmentSlot(lastEl, prevLastText, prevLastStart, lastText, lastStartTime, 'new-text-commit')) {
       changed = true;
     }
+    if (syncSegmentSlot(partialEl, prevPartialText, prevPartialStart, partialText, partialStartTime, 'new-text')) {
+      changed = true;
+    }
+
+    container._renderState = {
+      lastStartTime: lastText ? lastStartTime : null,
+      lastText,
+      partialStartTime: partialText ? partialStartTime : null,
+      partialText,
+    };
 
     if (changed) {
       if (!initialized) {
@@ -1737,8 +1921,13 @@
     const last = document.createElement('span');
     const partial = document.createElement('span');
     partial.className = 'partial-text';
-    last.addEventListener('animationend', () => last.classList.remove('new-text-commit'));
-    partial.addEventListener('animationend', () => partial.classList.remove('new-text'));
+    // Delegated listener cleans up inner highlight spans created by incremental
+    // patching, including spans carried over when partialEl is promoted to lastEl.
+    wrapper.addEventListener('animationend', (e) => {
+      if (e.target && e.target !== wrapper) {
+        e.target.classList.remove('new-text', 'new-text-commit');
+      }
+    });
     wrapper.appendChild(history);
     wrapper.appendChild(last);
     wrapper.appendChild(partial);
@@ -1806,17 +1995,15 @@
     if (!selectedLanguage) return;
 
     if (dataContent.dataset.language !== selectedLanguage) {
-      dataContent.innerHTML = '';
+      dataContent.replaceChildren();
       dataContent.dataset.language = selectedLanguage;
       const { card, btn } = makeLanguageCard(selectedLanguage);
       dataContent.appendChild(card);
       dataContent.appendChild(btn);
     }
 
-    const { historyItems, lastText, partialText } = buildLanguageText(selectedLanguage);
     const card = dataContent.querySelector('.language-card');
-    const wrapper = card.children[0];
-    updateContent(wrapper, 'single:' + selectedLanguage, historyItems, lastText, partialText, card);
+    updateContent(card.children[0], buildLanguageText(selectedLanguage), card);
   }
 
   function refreshGridView() {
@@ -1872,8 +2059,7 @@
     const existing = Array.from(gridContent.children).map(c => c.getAttribute('data-language'));
     const mismatch = existing.length !== languages.length || existing.some((l, i) => l !== languages[i]);
     if (mismatch) {
-      gridContent.innerHTML = '';
-      languages.forEach(lang => renderedText.delete('grid:' + lang));
+      gridContent.replaceChildren();
       languages.forEach(language => {
         const languageBox = document.createElement('div');
         languageBox.className = 'grid-lang-box relative flex min-h-0 flex-col overflow-hidden !rounded-xl border bg-[var(--rt-surface)] shadow-[0_14px_36px_color-mix(in_srgb,var(--rt-canvas)_72%,transparent)]';
@@ -1899,10 +2085,8 @@
       if (!languageBox) return;
       languageBox.style.gridColumn =
         (spanLast && idx === languageCount - 1) ? `span ${actualCols}` : '';
-      const { historyItems, lastText, partialText } = buildLanguageText(language);
       const card = languageBox.querySelector('.language-card');
-      const wrapper = card.children[0];
-      updateContent(wrapper, 'grid:' + language, historyItems, lastText, partialText, card);
+      updateContent(card.children[0], buildLanguageText(language), card);
     });
   }
 
