@@ -126,18 +126,86 @@ def _match_key(text: str) -> tuple[str, list[int]] | None:
     return (key, ends) if len(key) == len(ends) else None
 
 
-# A final this much shorter than the interim it replaces lost the turn's head rather
-# than revised it. Interims shorter than the minimum are left alone: on a few words
-# a legitimate re-recognition can easily halve the length.
-_SHRUNK_FINAL_RATIO = 0.5
-_SHRUNK_FINAL_MIN_INTERIM_WORDS = 6
+# A partial or final this much shorter than the interim it replaces (or whose head
+# dropped at least that much of the interim while continuing its end) lost the
+# turn's head rather than revised it. Interims shorter than the minimum are left
+# alone: on a few words a legitimate re-recognition can easily halve the length.
+_SHRUNK_RATIO = 0.5
+_SHRUNK_MIN_INTERIM_WORDS = 6
+_SHRUNK_PARTIAL_MAX_KEEPS = 3
+_TRAILING_BOUNDARY_PUNCT = "。！？!?，、；,.;:…—- "
 
 
-def _final_shrank(final: str, interim: str) -> bool:
-    """Whether `final` dropped most of what its `interim` already showed."""
-    interim_words = approx_word_count(interim)
-    return (interim_words >= _SHRUNK_FINAL_MIN_INTERIM_WORDS
-            and approx_word_count(final) < interim_words * _SHRUNK_FINAL_RATIO)
+def _collapse_cjk_spaces(text: str) -> str:
+    """Drop ASCII spaces providers insert between CJK characters."""
+    return "".join(
+        ch for i, ch in enumerate(text)
+        if not (ch == " " and 0 < i < len(text) - 1
+                and _is_wide(text[i - 1]) and _is_wide(text[i + 1]))
+    )
+
+
+def _append_tail(prev: str, raw_tail: str) -> str:
+    """Append `raw_tail` onto `prev` without duplicating boundary punctuation."""
+    if not any(not ch.isspace() and not _is_punct(ch) for ch in raw_tail):
+        return prev
+    base = prev.rstrip(_TRAILING_BOUNDARY_PUNCT)
+    tail = _collapse_cjk_spaces(raw_tail.lstrip())
+    if tail and _is_punct(tail[0]):
+        return base + tail
+    return _join_text(base, tail)
+
+
+def keep_partial(prev: str, got: str) -> tuple[str, bool]:
+    """Protect an open partial/final from a shrunk STT update.
+
+    Returns ``(text, kept)`` where ``kept`` is True when ``prev`` was retained
+    (possibly with ``got``'s new tail appended) and False when ``got`` is used
+    as-is. Normal growing updates return before match-key conversion or LCS.
+    """
+    if not prev or not got:
+        return got, False
+    prev_words = approx_word_count(prev)
+    if prev_words < _SHRUNK_MIN_INTERIM_WORDS:
+        return got, False
+    got_words = approx_word_count(got)
+    if got_words >= prev_words:
+        return got, False
+
+    prev_matched = _match_key(prev)
+    got_matched = _match_key(got)
+    if prev_matched is None or got_matched is None or not prev_matched[0]:
+        if got_words < prev_words * _SHRUNK_RATIO:
+            return prev, True
+        return got, False
+
+    prev_key, _ = prev_matched
+    got_key, got_ends = got_matched
+    overlap_len = 0
+    overlap_pos = -1
+    for length in range(min(len(prev_key), len(got_key)), 1, -1):
+        pos = got_key.find(prev_key[-length:])
+        if pos >= 0:
+            overlap_len = length
+            overlap_pos = pos
+            break
+
+    valid_suffix_overlap = False
+    if overlap_len >= 2:
+        cut = got_ends[overlap_pos + overlap_len - 1]
+        if approx_word_count(prev_key[-overlap_len:]) >= 0.8 and _word_start(got, cut) == cut:
+            valid_suffix_overlap = True
+
+    shrank = (
+        got_words < prev_words * _SHRUNK_RATIO
+        or (valid_suffix_overlap and overlap_pos == 0
+            and len(prev_key) - overlap_len >= len(prev_key) * _SHRUNK_RATIO)
+    )
+    if not shrank:
+        return got, False
+    if valid_suffix_overlap and overlap_pos + overlap_len < len(got_key):
+        return _append_tail(prev, got[cut:]), True
+    return prev, True
 
 
 def _committed_end(key: str, committed: str) -> int:
@@ -180,11 +248,7 @@ def _tidy_transcript(text: str) -> str:
     while i < len(text) and (text[i].isspace() or _is_punct(text[i])):
         i += 1
     text = text[i:].strip()
-    return "".join(
-        ch for i, ch in enumerate(text)
-        if not (ch == " " and 0 < i < len(text) - 1
-                and _is_wide(text[i - 1]) and _is_wide(text[i + 1]))
-    )
+    return _collapse_cjk_spaces(text)
 
 
 def _prefix_or_anchor_end(key: str, prefix: str) -> int:
@@ -345,6 +409,7 @@ class ScribeSessionManager:
         now = datetime.now(timezone.utc)
         self.last_partial_time = now
         self.last_partial_text = ""
+        self._partial_keep_count = 0
         self.last_recv_mono = time.monotonic()  # last time any message arrived from Scribe
         self._connection_start_mono: float | None = None  # set on each successful ws connect
         self._intentional_restart = False  # set when we deliberately drop the ws to reconnect
@@ -599,6 +664,7 @@ class ScribeSessionManager:
         self.seg_start_time = None
         self.pending_commit_text = ""
         self.last_partial_text = ""
+        self._partial_keep_count = 0
         self._clear_cap_wait()
         self.should_commit = False
         self._commit_at_chunk = None
@@ -802,6 +868,7 @@ class ScribeSessionManager:
         self._cancel_commit_timeout()
         self.seg_start_time = now if tail else None
         self.last_partial_text = tail
+        self._partial_keep_count = 0
         self.last_partial_time = now
         if tail:
             self.callback(self.session_id, self._build_transcription(tail, True, now))
@@ -838,14 +905,19 @@ class ScribeSessionManager:
                     self._forced_key = None  # the provider closed that turn
             if not transcript:
                 return
-            if not partial and _final_shrank(transcript, interim):
-                # A forced split, or Gemini on mixed-language speech, sometimes finals a
-                # turn as just its last few words; the interim still holds the rest.
-                logger.warning(
-                    f"Final much shorter than interim for {self.session_id}, keeping "
-                    f"interim: final={transcript!r}, interim={interim!r}"
-                )
-                transcript = interim
+            if partial and self._partial_keep_count >= _SHRUNK_PARTIAL_MAX_KEEPS:
+                self._partial_keep_count = 0
+            else:
+                kept_text, kept = keep_partial(interim, transcript)
+                self._partial_keep_count = self._partial_keep_count + 1 if (partial and kept) else 0
+                if kept:
+                    kind = (f"Partial ({self._partial_keep_count}/{_SHRUNK_PARTIAL_MAX_KEEPS})"
+                            if partial else "Final")
+                    logger.warning(
+                        f"{kind} much shorter than interim for {self.session_id}, keeping "
+                        f"interim: got={transcript!r}, interim={interim!r}, kept={kept_text!r}"
+                    )
+                    transcript = kept_text
             # A minimum length only means something where a single character is not a
             # word: a very short alphabetic fragment is almost always ASR noise, while
             # one or two Han/kana/Hangul characters can be a complete reply. Longer
@@ -1045,6 +1117,7 @@ class ScribeSessionManager:
         transcription = self._build_transcription(final_text, False, datetime.now(timezone.utc))
         self.seg_start_time = None
         self.pending_commit_text = ""
+        self._partial_keep_count = 0
         self._clear_cap_wait()
         logger.info(f"{reason} for {self.session_id}: {repr(final_text)}")
         self.callback(self.session_id, transcription)
