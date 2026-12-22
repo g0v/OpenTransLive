@@ -3,6 +3,7 @@
 # Licensed under the GNU AGPL v3.0
 # See LICENSE for details.
 import asyncio
+from collections.abc import Mapping
 import json
 import re
 from functools import lru_cache
@@ -651,9 +652,30 @@ def _glossary_language_family(tag: str) -> str | None:
     return "zho" if code == "yue" else code
 
 
+def _glossary_entry_score(entry: dict[str, str], folded_scores: dict[str, int]) -> int:
+    """Score a glossary entry from case-folded keyword scores.
+
+    Positive scores across distinct spellings of the entry are summed so mentions
+    in multiple languages combine. If no spelling has a positive score, fall back
+    to the highest matched score (decayed negative) so unmentioned spellings do
+    not pull down mentioned ones; unmatched entries score 0.
+    """
+    unique_keys = {term.casefold() for term in entry.values() if term}
+    matched = [folded_scores[k] for k in unique_keys if k in folded_scores]
+    if not matched:
+        return 0
+    positives = [s for s in matched if s > 0]
+    return sum(positives) if positives else max(matched)
+
+
 def glossary_keywords(entries: list[dict[str, str]], source_language: str = "",
-                      cap: int = _GLOSSARY_KEYWORD_CAP) -> list[str]:
-    """Glossary spellings for the correction pass, deduped in entry order.
+                      cap: int = _GLOSSARY_KEYWORD_CAP,
+                      scores: Mapping[str, int] | None = None) -> list[str]:
+    """Glossary spellings for the correction pass, deduped in priority order.
+
+    When `scores` is provided, entries are stably sorted by descending
+    `_glossary_entry_score` so frequently mentioned terms survive the cap and
+    ties keep their original storage order.
 
     Fed to the correction pass: a glossary swap is a literal match, so a name the
     ASR mangles ("Shaun Gow" for "Sean Gau") never matches and the term silently
@@ -664,11 +686,21 @@ def glossary_keywords(entries: list[dict[str, str]], source_language: str = "",
     ones are kept: the corrector would otherwise rewrite the source line into a
     target language's spelling. An unrecognised source language keeps them all.
     """
+    folded_scores: dict[str, int] = {}
+    if scores:
+        for kw, score in scores.items():
+            key = kw.casefold()
+            if key not in folded_scores or score > folded_scores[key]:
+                folded_scores[key] = score
+    ordered_entries = (
+        sorted(entries, key=lambda e: _glossary_entry_score(e, folded_scores), reverse=True)
+        if folded_scores else entries
+    )
     source = _glossary_language_family(source_language)
     keep = {source, "eng"} if source else None
     out: list[str] = []
     seen: set[str] = set()
-    for entry in entries:
+    for entry in ordered_entries:
         for lang, term in entry.items():
             if keep is not None and _glossary_language_family(lang) not in keep:
                 continue
@@ -681,7 +713,8 @@ def glossary_keywords(entries: list[dict[str, str]], source_language: str = "",
     return out
 
 
-def with_glossary_keywords(keywords, entries: list[dict[str, str]], source_language: str = "") -> list[str]:
+def with_glossary_keywords(keywords, entries: list[dict[str, str]], source_language: str = "",
+                           scores: Mapping[str, int] | None = None) -> list[str]:
     """`keywords` followed by the glossary spellings for `source_language` they
     do not already hold.
 
@@ -690,7 +723,7 @@ def with_glossary_keywords(keywords, entries: list[dict[str, str]], source_langu
     room is left.
     """
     out = list(keywords)
-    return out + [t for t in glossary_keywords(entries, source_language) if t not in out]
+    return out + [t for t in glossary_keywords(entries, source_language, scores=scores) if t not in out]
 
 
 @lru_cache(maxsize=64)
@@ -751,6 +784,15 @@ def rank_keywords(keywords: dict[str, int], locked_list: list[str], cap: int) ->
     }
 
 
+_on_keywords_reranked = None
+
+
+def set_keywords_reranked_callback(callback) -> None:
+    """Register an async callback invoked after `rerank_keywords` saves scores."""
+    global _on_keywords_reranked
+    _on_keywords_reranked = callback
+
+
 async def rerank_keywords(
     redis_client,
     session_id,
@@ -802,6 +844,11 @@ async def rerank_keywords(
     trimmed_final = rank_keywords(kept, locked_list, _KEYWORD_STORE_CAP)
     await save_current_keywords(redis_client, session_id, trimmed_final)
     logger.debug("keywords saved (%d, %d pinned): %s", len(trimmed_final), len(locked_list), trimmed_final)
+    if _on_keywords_reranked is not None:
+        try:
+            await _on_keywords_reranked(session_id)
+        except Exception as e:
+            log_exception(logger, e, "Keywords reranked callback error")
 
 
 # ---------------------------------------------------------------------------
@@ -967,7 +1014,9 @@ async def translate_transcription(
     # Glossary spellings join only the corrector's keywords: the translator gets
     # the term swapped into its input and listed as a fixed term (translate_line),
     # so repeating the other languages' spellings there would just be noise.
-    correct_keywords = ', '.join(with_glossary_keywords(ranked, glossary, scribe_language))
+    correct_keywords = ', '.join(
+        with_glossary_keywords(ranked, glossary, scribe_language, scores=current_keywords)
+    )
 
     translated_lists = {language: [] for language in languages}
     for transcription in cached_data.get("transcriptions", []):

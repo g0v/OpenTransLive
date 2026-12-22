@@ -52,6 +52,21 @@ class TranslateTranscriptionTest(unittest.IsolatedAsyncioTestCase):
             await self._run("一段夠長的正式句子")
         self.assertEqual(self.translator.correct.call_args.kwargs["keywords"], "高聖, Sean Gau")
 
+    async def test_corrector_ranks_glossary_using_full_keyword_scores_past_prompt_cap(self) -> None:
+        scores = {f"kw{i}": 1000 - i for i in range(ts._KEYWORD_PROMPT_CAP + 5)}
+        scores["LateTerm"] = 10  # ranked below _KEYWORD_PROMPT_CAP
+        self.keywords = (scores, [])
+        glossary = [
+            {"en": "FirstUnmentioned", "fr": "Premier"},
+            {"en": "LateTerm", "fr": "Tardif"},
+        ]
+        with (patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)),
+              patch.object(ts, "get_session_scribe_language", AsyncMock(return_value="eng"))):
+            await self._run("a committed sentence here")
+        kw_list = self.translator.correct.call_args.kwargs["keywords"].split(", ")
+        glossary_part = kw_list[ts._KEYWORD_PROMPT_CAP:]
+        self.assertEqual(glossary_part, ["LateTerm", "FirstUnmentioned"])
+
     async def test_room_without_target_languages_delivers_corrected_line_as_source(self) -> None:
         self.rules = [{"from": "Shaun", "to": "Sean", "target": ts.FLOW_TARGET}]
 
@@ -192,6 +207,60 @@ class GlossaryKeywordsTest(unittest.TestCase):
 
     def test_unrecognised_source_language_keeps_every_spelling(self) -> None:
         self.assertEqual(len(ts.glossary_keywords(self.ENTRIES, "xx")), 4)
+
+    def test_late_frequently_mentioned_entry_survives_cap(self) -> None:
+        entries = [{"en": f"term{i}", "fr": f"terme{i}"} for i in range(120)]
+        scores = {"term115": 10, "term105": 5}
+        result = ts.glossary_keywords(entries, "eng", cap=100, scores=scores)
+        self.assertEqual(len(result), 100)
+        self.assertEqual(result[:2], ["term115", "term105"])
+        self.assertNotIn("term99", result)
+        self.assertNotIn("term98", result)
+        self.assertIn("term97", result)
+
+    def test_case_insensitive_matching_and_dedup_within_entry(self) -> None:
+        entries = [
+            {"en": "Alpha", "fr": "alpha"},  # duplicate spelling across languages
+            {"en": "Beta", "zh-TW": "貝塔"},
+        ]
+        # Case variants in scores take max (not sum): Alpha gets max(3, 5) = 5, not 8 or 10.
+        # Beta gets 4 + 2 = 6 across distinct spellings.
+        scores = {"alpha": 3, "ALPHA": 5, "beta": 4, "貝塔": 2}
+        result = ts.glossary_keywords(entries, "eng", scores=scores)
+        self.assertEqual(result, ["Beta", "Alpha"])
+
+    def test_multilingual_positive_sum_ignores_negative_spelling(self) -> None:
+        entries = [
+            {"en": "Single", "zh-TW": "單一"},
+            {"en": "Multi", "zh-TW": "多語", "ja": "マルチ"},
+        ]
+        # Multi: positive spellings sum to 2 + 3 = 5; negative -50 must not offset them.
+        # Single: 4.
+        scores = {"Single": 4, "multi": 2, "多語": 3, "マルチ": -50}
+        result = ts.glossary_keywords(entries, "eng", scores=scores)
+        self.assertEqual(result, ["Multi", "Single"])
+
+    def test_all_negative_falls_back_to_max_and_unmatched_scores_zero(self) -> None:
+        entries = [
+            {"en": "VeryStale", "zh-TW": "很舊"},
+            {"en": "LessStale", "zh-TW": "較新"},
+            {"en": "Unmatched", "zh-TW": "未出現"},
+        ]
+        scores = {"VeryStale": -20, "很舊": -15, "LessStale": -2, "較新": -30}
+        result = ts.glossary_keywords(entries, "eng", scores=scores)
+        # Unmatched=0 > LessStale=max(-2,-30)=-2 > VeryStale=max(-20,-15)=-15
+        self.assertEqual(result, ["Unmatched", "LessStale", "VeryStale"])
+
+    def test_ties_preserve_original_storage_order(self) -> None:
+        entries = [
+            {"en": "First"},
+            {"en": "Second"},
+            {"en": "Third"},
+            {"en": "Fourth"},
+        ]
+        scores = {"Third": 3, "First": 3, "Fourth": 1, "Second": 1}
+        result = ts.glossary_keywords(entries, "eng", scores=scores)
+        self.assertEqual(result, ["First", "Third", "Second", "Fourth"])
 
 
 if __name__ == "__main__":

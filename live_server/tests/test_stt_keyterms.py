@@ -73,6 +73,22 @@ class ProviderKeytermsTest(unittest.IsolatedAsyncioTestCase):
         await _manager("gemini")._handshake(ws)
         self.assertNotIn("customVocabulary", ws.sent[0]["setup"]["inputAudioTranscription"])
 
+    def test_set_keyterms_skips_duplicate_truncation_warnings_when_unchanged(self) -> None:
+        terms = [f"t{i}" for i in range(60)]
+        with self.assertLogs("app.scribe_manager", level="WARNING") as logs:
+            manager = _manager("elevenlabs-v2", terms)
+            # Repeating with identical resulting keyterms must not warn again.
+            manager.set_keyterms(terms)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("capped at 50", logs.output[0])
+
+        # Changing the kept list still emits a warning.
+        changed = [f"u{i}" for i in range(60)]
+        with self.assertLogs("app.scribe_manager", level="WARNING") as logs2:
+            manager.set_keyterms(changed)
+        self.assertEqual(len(logs2.output), 1)
+        self.assertIn("capped at 50", logs2.output[0])
+
 
 class _Request:
     def __init__(self, body: dict) -> None:
@@ -120,6 +136,23 @@ class KeywordsEndpointTest(unittest.IsolatedAsyncioTestCase):
         manager = _manager("elevenlabs", ["pin"])
         await self._post(manager, {"keywords": ["a", "b"]})
         self.assertEqual(manager.keyterms, ["pin"])
+
+    async def test_new_pins_order_glossary_by_keyword_scores(self) -> None:
+        manager = SCRIBE_MANAGERS["elevenlabs"]("room", lambda *_args: None, language_code="eng")
+        glossary = [{"en": "Cold", "fr": "Froid"}, {"en": "Hot", "fr": "Chaud"}]
+        with (
+            patch.object(app, "_require_session_owner", AsyncMock()),
+            patch.object(app, "_emit_session_settings_update", AsyncMock()),
+            patch.object(ts, "get_keywords_and_locked", AsyncMock(return_value=({"Hot": 9, "Cold": 1}, []))),
+            patch.object(ts, "save_locked_keywords", AsyncMock()),
+            patch.object(ts, "save_current_keywords", AsyncMock()),
+            patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)),
+            patch.dict(app.active_scribe_managers, {"room": manager}, clear=True),
+        ):
+            await app.update_session_keywords_endpoint(
+                _Request({"keywords": ["pin", "Hot", "Cold"], "locked_keywords": ["pin"]}), "room"
+            )
+        self.assertEqual(manager.keyterms, ["pin", "Hot", "Cold"])
 
     async def test_overlapping_pin_updates_leave_the_manager_on_the_saved_list(self) -> None:
         manager = _manager("elevenlabs")
@@ -194,6 +227,56 @@ class GlossaryEndpointTest(unittest.IsolatedAsyncioTestCase):
         stop.assert_not_awaited()
         get_or_create.assert_not_awaited()
 
+    async def test_saved_glossary_orders_spellings_by_keyword_scores(self) -> None:
+        manager = SCRIBE_MANAGERS["elevenlabs"]("room", lambda *_args: None, language_code="eng")
+        with (
+            patch.object(app, "_require_session_owner", AsyncMock()),
+            patch.object(app, "_emit_session_settings_update", AsyncMock()),
+            patch.object(ts, "get_keywords_and_locked",
+                         AsyncMock(return_value=({"pin": 1, "Late": 12, "Early": 1}, ["pin"]))),
+            patch.object(ts, "save_glossary", AsyncMock()),
+            patch.dict(app.active_scribe_managers, {"room": manager}, clear=True),
+        ):
+            await app.update_session_glossary_endpoint(
+                _Request({"glossary": [
+                    {"en": "Early", "fr": "Tot"},
+                    {"en": "Late", "fr": "Tard"},
+                ]}),
+                "room",
+            )
+        self.assertEqual(manager.keyterms, ["pin", "Late", "Early"])
+
+
+class KeywordsRerankedCallbackTest(unittest.IsolatedAsyncioTestCase):
+    async def test_callback_updates_live_manager_with_current_pins_and_scores(self) -> None:
+        manager = SCRIBE_MANAGERS["elevenlabs"]("room", lambda *_args: None, language_code="eng")
+        glossary = [{"en": "Cold", "fr": "Froid"}, {"en": "Hot", "fr": "Chaud"}]
+        with (
+            patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)),
+            patch.object(ts, "get_keywords_and_locked",
+                         AsyncMock(return_value=({"Hot": 8, "Cold": 1}, ["fresh_pin"]))),
+            patch.dict(app.active_scribe_managers, {"room": manager}, clear=True),
+        ):
+            await app._on_keywords_reranked("room")
+        self.assertEqual(manager.keyterms, ["fresh_pin", "Hot", "Cold"])
+
+    async def test_callback_is_noop_without_manager_or_glossary(self) -> None:
+        get_glossary = AsyncMock(return_value=[])
+        with (
+            patch.object(ts, "get_glossary", get_glossary),
+            patch.dict(app.active_scribe_managers, {}, clear=True),
+        ):
+            await app._on_keywords_reranked("missing")
+        get_glossary.assert_not_awaited()
+
+        manager = SCRIBE_MANAGERS["elevenlabs"]("room", lambda *_args: None, keyterms=["keep"])
+        with (
+            patch.object(ts, "get_glossary", get_glossary),
+            patch.dict(app.active_scribe_managers, {"room": manager}, clear=True),
+        ):
+            await app._on_keywords_reranked("room")
+        self.assertEqual(manager.keyterms, ["keep"])
+
 
 class ManagerCreationTest(unittest.IsolatedAsyncioTestCase):
     async def _create(self, language: str, pins: list[str], glossary: list[dict[str, str]]):
@@ -222,6 +305,26 @@ class ManagerCreationTest(unittest.IsolatedAsyncioTestCase):
         ]
         manager = await self._create("cmn-Hant-TW", ["Beta", "Alpha"], glossary)
         self.assertEqual(manager.keyterms, ["Beta", "Alpha", "貝塔", "Lin Wei-ting", "林偉庭"])
+
+    async def test_new_manager_orders_glossary_by_keyword_scores(self) -> None:
+        glossary = [
+            {"en": "First", "fr": "Premier"},
+            {"en": "Second", "fr": "Deuxieme"},
+        ]
+        with (
+            patch.object(ts, "get_session_scribe_language", AsyncMock(return_value="eng")),
+            patch.object(ts, "get_session_partial_interval", AsyncMock(return_value=None)),
+            patch.object(ts, "get_session_stt_provider", AsyncMock(return_value="elevenlabs")),
+            patch.object(ts, "get_keywords_and_locked",
+                         AsyncMock(return_value=({"pin": 1, "Second": 10, "First": 2}, ["pin"]))),
+            patch.object(ts, "get_glossary", AsyncMock(return_value=glossary)),
+            patch.object(ts, "get_session_languages", AsyncMock(return_value=[])),
+            patch.object(app, "get_youtube_start_time", AsyncMock(return_value=None)),
+            patch.object(SCRIBE_MANAGERS["elevenlabs"], "start", AsyncMock()),
+            patch.dict(app.active_scribe_managers, {}, clear=True),
+        ):
+            manager = await app._get_or_create_scribe_manager("room")
+        self.assertEqual(manager.keyterms, ["pin", "Second", "First"])
 
     def test_pins_survive_the_provider_cap_ahead_of_the_glossary(self) -> None:
         pins = [f"pin{i}" for i in range(40)]

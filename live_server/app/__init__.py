@@ -500,10 +500,12 @@ async def _get_or_create_scribe_manager(session_id, *, force_new: bool = False) 
         # Only pinned keywords and glossary spellings bias recognition: the unpinned
         # keywords are reranked and pruned automatically, and an operator should decide
         # what the model is pushed toward.
-        _, pinned_keywords = await get_keywords_and_locked(redis_client, session_id)
+        current_keywords, pinned_keywords = await get_keywords_and_locked(redis_client, session_id)
         glossary = await get_glossary(redis_client, session_id)
         translate_languages = await get_session_languages(redis_client, session_id)
-        keyterms = with_glossary_keywords(pinned_keywords, glossary, language_code)
+        keyterms = with_glossary_keywords(
+            pinned_keywords, glossary, language_code, scores=current_keywords
+        )
         manager = create_scribe_manager(provider, session_id, on_scribe_transcription, language_code=language_code,
                                         partial_interval=partial_interval, status_callback=_emit_scribe_status,
                                         keyterms=keyterms, translate_languages=translate_languages)
@@ -511,6 +513,25 @@ async def _get_or_create_scribe_manager(session_id, *, force_new: bool = False) 
         active_scribe_managers[session_id] = manager
         asyncio.create_task(manager.start())
         return manager
+
+
+async def _on_keywords_reranked(session_id: str) -> None:
+    """Refresh live STT keyterms when keyword reranking updates mention scores."""
+    if session_id not in active_scribe_managers:
+        return
+    from .translation_service import get_glossary, get_keywords_and_locked, with_glossary_keywords
+    async with _get_or_create_lock(_scribe_create_locks, session_id):
+        manager = active_scribe_managers.get(session_id)
+        if manager is None:
+            return
+        glossary = await get_glossary(redis_client, session_id)
+        if not glossary:
+            return
+        # Re-read under the lock so a concurrent pin or score update is never clobbered.
+        current_keywords, current_locked = await get_keywords_and_locked(redis_client, session_id)
+        manager.set_keyterms(
+            with_glossary_keywords(current_locked, glossary, manager.language_code, scores=current_keywords)
+        )
 
 
 def _get_or_create_translation_manager(session_id):
@@ -533,6 +554,8 @@ async def lifespan(app: FastAPI):
     _limiter_redis = _create_redis_client()
     await FastAPILimiter.init(_limiter_redis)
     segment_write_queue.start()
+    from .translation_service import set_keywords_reranked_callback
+    set_keywords_reranked_callback(_on_keywords_reranked)
     yield
     # Shutdown
     logger.info("Shutting down resources")
@@ -2709,7 +2732,11 @@ async def update_session_keywords_endpoint(request: Request, sid: str):
             manager = active_scribe_managers.get(sid)
             if manager is not None:
                 glossary = await get_glossary(redis_client, sid)
-                manager.set_keyterms(with_glossary_keywords(locked_keywords, glossary, manager.language_code))
+                manager.set_keyterms(
+                    with_glossary_keywords(
+                        locked_keywords, glossary, manager.language_code, scores=keywords_dict
+                    )
+                )
     await save_current_keywords(redis_client, sid, keywords_dict)
 
     result = {"keywords": list(keywords_dict.keys())}
@@ -2896,8 +2923,12 @@ async def update_session_glossary_endpoint(request: Request, sid: str):
         await save_glossary(redis_client, sid, entries)
         manager = active_scribe_managers.get(sid)
         if manager is not None:
-            _, pinned_keywords = await get_keywords_and_locked(redis_client, sid)
-            manager.set_keyterms(with_glossary_keywords(pinned_keywords, entries, manager.language_code))
+            current_keywords, pinned_keywords = await get_keywords_and_locked(redis_client, sid)
+            manager.set_keyterms(
+                with_glossary_keywords(
+                    pinned_keywords, entries, manager.language_code, scores=current_keywords
+                )
+            )
     await _emit_session_settings_update(sid, "glossary")
     return {"glossary": entries}
 

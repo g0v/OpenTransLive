@@ -131,6 +131,19 @@ class AutoKeywordsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("kw148", saved)
         self.assertNotIn("kw149", saved)
 
+    async def test_rerank_keywords_invokes_callback(self) -> None:
+        redis_store = _RedisStore()
+        redis_store.data["keywords:room-1"] = json.dumps({"Alpha": 2, "Pin": 1})
+        redis_store.data["locked_keywords:room-1"] = json.dumps(["Pin"])
+
+        prev_cb = ts._on_keywords_reranked
+        cb = AsyncMock()
+        ts.set_keywords_reranked_callback(cb)
+        self.addCleanup(ts.set_keywords_reranked_callback, prev_cb)
+
+        await ts.rerank_keywords(redis_store, "room-1", None, "Alpha mentioned", extract=False)
+        cb.assert_awaited_once_with("room-1")
+
     async def test_endpoints_validate_and_persist(self) -> None:
         redis_store = _RedisStore()
         require_owner = AsyncMock()

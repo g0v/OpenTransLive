@@ -412,6 +412,7 @@ class ScribeSessionManager:
         # right away. Mic off/on or a provider/language change retries at once; with the
         # mic left on, the manager's cache eviction (5 min) lets the next chunk retry.
         self.rejected = ""
+        self._keyterms_initialized = False
         self.keyterms: list[str] = []
         self.set_keyterms(keyterms)
         self.seg_start_time = None
@@ -500,29 +501,38 @@ class ScribeSessionManager:
                 continue
             seen.add(term)
             kept.append(term)
-        if too_long:
-            logger.warning(
-                f"{self.PROVIDER}: {too_long} keyterm(s) over {self.MAX_KEYTERM_CHARS} "
-                f"chars dropped for {self.session_id}"
-            )
+        capped_count = 0
         if self.MAX_KEYTERMS is not None and len(kept) > self.MAX_KEYTERMS:
-            logger.warning(
-                f"{self.PROVIDER}: keyterms capped at {self.MAX_KEYTERMS} for "
-                f"{self.session_id}; {len(kept) - self.MAX_KEYTERMS} dropped"
-            )
+            capped_count = len(kept) - self.MAX_KEYTERMS
             kept = kept[:self.MAX_KEYTERMS]
+        total_chars_dropped = 0
         if self.MAX_KEYTERMS_TOTAL_CHARS is not None:
             total = 0
             for i, term in enumerate(kept):
                 total += len(term)
                 if total > self.MAX_KEYTERMS_TOTAL_CHARS:
-                    logger.warning(
-                        f"{self.PROVIDER}: keyterms over {self.MAX_KEYTERMS_TOTAL_CHARS} "
-                        f"chars in total for {self.session_id}; {len(kept) - i} dropped"
-                    )
+                    total_chars_dropped = len(kept) - i
                     kept = kept[:i]
                     break
+        if self._keyterms_initialized and kept == self.keyterms:
+            return
+        if too_long:
+            logger.warning(
+                f"{self.PROVIDER}: {too_long} keyterm(s) over {self.MAX_KEYTERM_CHARS} "
+                f"chars dropped for {self.session_id}"
+            )
+        if capped_count:
+            logger.warning(
+                f"{self.PROVIDER}: keyterms capped at {self.MAX_KEYTERMS} for "
+                f"{self.session_id}; {capped_count} dropped"
+            )
+        if total_chars_dropped:
+            logger.warning(
+                f"{self.PROVIDER}: keyterms over {self.MAX_KEYTERMS_TOTAL_CHARS} "
+                f"chars in total for {self.session_id}; {total_chars_dropped} dropped"
+            )
         self.keyterms = kept
+        self._keyterms_initialized = True
 
     def get_usage_stats(self) -> dict:
         """Return audio usage counters for this session."""
