@@ -50,6 +50,15 @@ _CORRECT_PROMPT = _CONFIG["prompts"]["correct"]
 _TRANSLATE_PROMPT = _CONFIG["prompts"]["translate"]
 _EXTRACT_KEYWORDS_PROMPT = _CONFIG["prompts"]["extract_keywords"]
 _LANGUAGE_GUIDANCE = _CONFIG.get("language_guidance", {})
+
+
+def _lookup_language_guidance(language: str) -> str | None:
+    """Return target-language guidance using BCP-47 prefix fallback (e.g. en-GB -> en)."""
+    parts = language.split("-")
+    for i in range(len(parts), 0, -1):
+        if guidance := _LANGUAGE_GUIDANCE.get("-".join(parts[:i])):
+            return guidance
+    return None
 # Optional: a deployer's own models.toml predating the glossary feature has no
 # such prompt, and load_secret_toml replaces the example wholesale rather than
 # merging. Missing prompt/params disable generation (reported as 503) instead of
@@ -301,7 +310,7 @@ class ChatCompletionTranslator(BaseTranslator):
         )
         terms_line = (
             f"Fixed terms (names already in {language}; copy each exactly as written - "
-            f"never split, punctuate, or reword it; never output this list): {terms}\n"
+            f"never split, punctuate, add emphasis/Markdown, or reword it; never output this list): {terms}\n"
             if terms else ""
         )
         # A deployer's own models.toml may predate {terms}; str.format ignores
@@ -314,7 +323,7 @@ class ChatCompletionTranslator(BaseTranslator):
             terms=terms_line,
             prev_translation=prev_translation or _NO_PREV,
         )
-        if guidance := _LANGUAGE_GUIDANCE.get(language):
+        if guidance := _lookup_language_guidance(language):
             system_prompt = f"{system_prompt}\n\nTarget-language guidance:\n{guidance}"
         body = {
             **(self.translate_commit_params if commit else self.translate_params),

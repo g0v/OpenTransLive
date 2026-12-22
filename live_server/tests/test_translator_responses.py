@@ -65,7 +65,8 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
                 )
             else:
                 await self.translator.translate(
-                    text="hello", language="English", context=kwargs.get("context", ""),
+                    text="hello", language=kwargs.get("language", "English"),
+                    context=kwargs.get("context", ""),
                     prev_translation="", keywords=kwargs.get("keywords", ""), commit=commit,
                     terms=kwargs.get("terms", ""),
                 )
@@ -100,7 +101,7 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "never output this list): A\n"
             "Fixed terms (names already in English; copy each exactly as written - never split, "
-            "punctuate, or reword it; never output this list): Damn True Festival\n"
+            "punctuate, add emphasis/Markdown, or reword it; never output this list): Damn True Festival\n"
             "Previous translation:",
             prompt,
         )
@@ -116,6 +117,36 @@ class RequestBodyTest(unittest.IsolatedAsyncioTestCase):
         long_ctx = "".join(chr(ord("a") + (i % 26)) for i in range(500))
         long_user = (await self._body("translate", False, context=long_ctx))["messages"][1]["content"]
         self.assertIn(f"<context>{long_ctx[-300:]}</context>", long_user)
+
+    async def test_translate_appends_language_guidance_with_bcp47_fallback(self) -> None:
+        for lang in ("zh-Hant-TW", "en-US"):
+            with self.subTest(language=lang):
+                prompt = (await self._body("translate", False, language=lang))["messages"][0]["content"]
+                self.assertIn("Target-language guidance:", prompt)
+
+        for lang in ("zh-Hans-CN", "ja-JP"):
+            with self.subTest(language=lang):
+                prompt = (await self._body("translate", False, language=lang))["messages"][0]["content"]
+                self.assertNotIn("Target-language guidance:", prompt)
+
+        custom_guidance = {
+            "en": "Generic English guidance.",
+            "en-GB": "British English guidance.",
+            "zh-Hant-TW": "Taiwan guidance.",
+        }
+        with patch("app.translators.providers._LANGUAGE_GUIDANCE", custom_guidance):
+            for lang in ("en-US", "en-AU", "en"):
+                with self.subTest(fallback_for=lang):
+                    prompt = (await self._body("translate", False, language=lang))["messages"][0]["content"]
+                    self.assertIn("Generic English guidance.", prompt)
+                    self.assertNotIn("British English guidance.", prompt)
+
+            en_gb = (await self._body("translate", False, language="en-GB"))["messages"][0]["content"]
+            self.assertIn("British English guidance.", en_gb)
+            self.assertNotIn("Generic English guidance.", en_gb)
+
+            zh_cn = (await self._body("translate", False, language="zh-Hans-CN"))["messages"][0]["content"]
+            self.assertNotIn("Target-language guidance:", zh_cn)
 
 
 if __name__ == "__main__":
