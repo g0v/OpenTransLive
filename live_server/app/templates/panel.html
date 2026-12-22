@@ -2548,6 +2548,7 @@
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape' || isImeComposing(e)) return
     document.querySelectorAll('.modal-overlay:not(.hidden)').forEach(function (modal) {
+      if (modal.id === 'flow-edit-modal') return
       if (modal.dataset.modalPending !== 'true') modal.classList.add('hidden')
     })
   })
@@ -2873,6 +2874,8 @@
       let partialEndTime = 0
       let editingStartTime = null
       let editPending = false // false, 'save', 'retranslate' or 'delete'
+      // Segments currently being mutated by another panel in this session.
+      const remoteEditingSegments = new Set()
       // Values the open editor started from; a field equal to its entry is unedited.
       let editOriginal = null
       let editGeneration = 0 // bumped on every open/close; drops stale translation replies
@@ -3165,6 +3168,7 @@
       // Drop a deleted line; an editor open on it closes since there is nothing left to edit.
       function removeCommitted(startTime) {
         const key = segmentKey(startTime)
+        remoteEditingSegments.delete(key)
         const row = committedRows.get(key)
         if (row) {
           const anchor = captureScroll()
@@ -3289,22 +3293,38 @@
         return changes
       }
 
+      function isRemotelyLocked() {
+        return editingStartTime !== null && !editPending && remoteEditingSegments.has(segmentKey(editingStartTime))
+      }
+
       function updateSaveState() {
-        flowEditSubmit.disabled = !!editPending || languageRetranslatesPending.size > 0
+        flowEditSubmit.disabled = !!editPending || isRemotelyLocked() || languageRetranslatesPending.size > 0
           || !Object.keys(draftChanges()).length
+      }
+
+      function syncEditControls() {
+        const locked = isRemotelyLocked()
+        const inputsDisabled = !!editPending || locked
+        flowEditModal.dataset.modalPending = editPending ? 'true' : 'false'
+        flowEditForm.setAttribute('aria-busy', inputsDisabled ? 'true' : 'false')
+        for (const control of [flowEditText, flowEditUseTranscript, flowEditRetranslateAll, flowEditDelete, ...languageFields()]) {
+          control.disabled = inputsDisabled
+        }
+        for (const control of [flowEditCancel, flowEditClose]) {
+          control.disabled = !!editPending
+        }
+        for (const button of flowEditForm.querySelectorAll('.flow-edit-lang-retranslate')) {
+          button.disabled = inputsDisabled || languageRetranslatesPending.has(button.dataset.lang)
+        }
+        if (!editPending && locked) {
+          flowEditStatus.textContent = 'Another panel is updating this sentence…'
+        }
+        updateSaveState()
       }
 
       // `pending` is false or the action in flight: 'save', 'retranslate' or 'delete'.
       function setEditPending(pending) {
         editPending = pending
-        flowEditModal.dataset.modalPending = pending ? 'true' : 'false'
-        flowEditForm.setAttribute('aria-busy', pending ? 'true' : 'false')
-        for (const control of [flowEditText, flowEditUseTranscript, flowEditRetranslateAll, flowEditDelete, flowEditCancel, flowEditClose, ...languageFields()]) {
-          control.disabled = !!pending
-        }
-        for (const button of flowEditForm.querySelectorAll('.flow-edit-lang-retranslate')) {
-          button.disabled = !!pending || languageRetranslatesPending.has(button.dataset.lang)
-        }
         flowEditSpinner.classList.toggle('hidden', pending !== 'save')
         flowEditSubmitLabel.textContent = pending === 'save' ? 'Saving…' : 'Save'
         flowEditRetranslateSpinner.classList.toggle('hidden', pending !== 'retranslate')
@@ -3312,7 +3332,7 @@
         flowEditDeleteSpinner.classList.toggle('hidden', pending !== 'delete')
         flowEditDeleteLabel.textContent = pending === 'delete' ? 'Deleting…' : 'Delete'
         if (pending) flowEditStatus.textContent = { save: 'Saving…', retranslate: 'Retranslating…', delete: 'Deleting…' }[pending]
-        updateSaveState()
+        syncEditControls()
         updateCount()
       }
 
@@ -3334,8 +3354,10 @@
         const field = wrap.querySelector('textarea')
         field.dataset.lang = lang
         field.value = value
+        field.disabled = !!editPending || isRemotelyLocked()
         const button = wrap.querySelector('button')
         button.dataset.lang = lang
+        button.disabled = !!editPending || isRemotelyLocked()
         // The `source` key is the corrected line itself in a room without targets.
         if (lang === 'source') button.classList.add('hidden')
         else button.addEventListener('click', () => retranslateLanguage(field, button))
@@ -3374,6 +3396,17 @@
         return editOriginal !== null && segmentKey(startTime) === segmentKey(editingStartTime)
       }
 
+      function unlockOpenEditor(startTime) {
+        const row = committedRows.get(segmentKey(startTime))
+        if (row) {
+          editGeneration++
+          languageRetranslatesPending.clear()
+          fillEditor(row.dataset.src || '', row._translated || {}, row.dataset.transcript || '')
+        }
+        flowEditStatus.textContent = ''
+        syncEditControls()
+      }
+
       // A revision pushed while the editor is open (another tab, or our own
       // save) refreshes the fields still showing their opening value; fields
       // the operator changed are left alone.
@@ -3405,10 +3438,13 @@
         languageRetranslatesPending.clear()
         fillEditor(row.dataset.src || '', row._translated || {}, row.dataset.transcript || '')
         flowEditStatus.textContent = ''
+        syncEditControls()
         flowEditModal.classList.remove('hidden')
         setTimeout(() => {
-          flowEditText.focus()
-          flowEditText.select()
+          if (!flowEditText.disabled) {
+            flowEditText.focus()
+            flowEditText.select()
+          }
         }, 0)
       }
 
@@ -3444,7 +3480,7 @@
       }
 
       async function retranslateAll() {
-        if (editPending || editingStartTime === null || languageRetranslatesPending.size) return
+        if (editPending || isRemotelyLocked() || editingStartTime === null || languageRetranslatesPending.size) return
         const corrected = requireSource()
         if (!corrected) return
         if (draftChanges().translated && !confirm('Discard edited translations and retranslate all?')) return
@@ -3467,7 +3503,7 @@
       // stored until Save.
       async function retranslateLanguage(field, button) {
         const lang = field.dataset.lang
-        if (editPending || editingStartTime === null || languageRetranslatesPending.has(lang)) return
+        if (editPending || isRemotelyLocked() || editingStartTime === null || languageRetranslatesPending.has(lang)) return
         const source = requireSource()
         if (!source) return
         if (field.value !== (editOriginal.translated[lang] || '') && !confirm('Replace your edit with a new translation?')) return
@@ -3501,7 +3537,7 @@
       }
 
       async function deleteSegment() {
-        if (editPending || editingStartTime === null) return
+        if (editPending || isRemotelyLocked() || editingStartTime === null) return
         if (!confirm('Delete this sentence for everyone? This cannot be undone.')) return
         const startTime = editingStartTime
         setEditPending('delete')
@@ -3530,6 +3566,10 @@
         updateSaveState()
         flowEditText.focus()
       })
+      document.addEventListener('keydown', function (event) {
+        if (event.key !== 'Escape' || isImeComposing(event)) return
+        if (!flowEditModal.classList.contains('hidden') && !editPending) closeFlowEditor()
+      })
       flowEditModal.addEventListener('mousedown', function (event) {
         if (event.target === flowEditModal && !editPending) closeFlowEditor()
       })
@@ -3543,6 +3583,7 @@
         if (event.key !== 'Enter' || isImeComposing(event) || event.altKey) return
         if (event.shiftKey) return
         event.preventDefault()
+        if (editPending || isRemotelyLocked()) return
         if (event.repeat) return
         if (event.target === flowEditText && !event.ctrlKey && !event.metaKey) retranslateAll()
         else flowEditForm.requestSubmit()
@@ -3550,7 +3591,7 @@
 
       flowEditForm.addEventListener('submit', async function (event) {
         event.preventDefault()
-        if (editPending || editingStartTime === null || languageRetranslatesPending.size) return
+        if (editPending || isRemotelyLocked() || editingStartTime === null || languageRetranslatesPending.size) return
         if (!requireSource()) return
         const changes = draftChanges()
         if (!Object.keys(changes).length) return
@@ -3598,6 +3639,23 @@
         removeCommitted(data.start_time)
       })
 
+      socket.on('segment_editing', function (data) {
+        if (!data || data.session_id !== sessionId) return
+        if (editPending && isEditorOpenOn(data.start_time)) return
+        const key = segmentKey(data.start_time)
+        if (data.editing) {
+          remoteEditingSegments.add(key)
+          if (isEditorOpenOn(data.start_time)) {
+            editGeneration++
+            languageRetranslatesPending.clear()
+            syncEditControls()
+          }
+        } else {
+          const wasLocked = remoteEditingSegments.delete(key)
+          if (wasLocked && isEditorOpenOn(data.start_time)) unlockOpenEditor(data.start_time)
+        }
+      })
+
       // Reconcile every visible row after a reconnect. Live events can arrive while
       // the server is loading this snapshot, so never overwrite those newer values.
       socket.on('joined_session', function (data) {
@@ -3606,9 +3664,13 @@
         for (const segment of segments) {
           if (liveSegmentsSinceConnect.has(segmentKey(segment.start_time))) continue
           if (!replaceCommitted(segment)) renderCommitted(segment, false)
+          refreshOpenEditor(segment)
         }
         awaitingJoinSnapshot = false
         liveSegmentsSinceConnect.clear()
+        const wasRemotelyLocked = isRemotelyLocked()
+        remoteEditingSegments.clear()
+        if (wasRemotelyLocked && isEditorOpenOn(editingStartTime)) unlockOpenEditor(editingStartTime)
         // A limit change pushed while disconnected is missed, and the primary
         // owner's panel doesn't poll; re-read it so the hint/locks converge.
         applySettingsUpdate('language-limit')

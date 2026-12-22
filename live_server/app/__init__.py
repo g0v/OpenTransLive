@@ -998,6 +998,27 @@ async def _publish_segment_deleted(sid: str, start_time: float) -> None:
     )
 
 
+@asynccontextmanager
+async def _broadcast_segment_editing(sid: str, start_time: float):
+    """Bracket a locked segment mutation with segment_editing true/false events."""
+    await sio.emit(
+        "segment_editing",
+        {"session_id": sid, "start_time": start_time, "editing": True},
+        room=sid,
+    )
+    try:
+        yield
+    finally:
+        try:
+            await sio.emit(
+                "segment_editing",
+                {"session_id": sid, "start_time": start_time, "editing": False},
+                room=sid,
+            )
+        except Exception as e:
+            log_exception(logger, e, f"Failed to broadcast segment_editing(false) for {_hash_token(sid)}")
+
+
 def _parse_cached_segment(raw, sid: str, label: str) -> dict | None:
     """Decode one cached segment, dropping a malformed entry instead of failing the read."""
     try:
@@ -3774,44 +3795,45 @@ async def _retranslate_committed_segment(
             raise HTTPException(status_code=502, detail="Translation service failed") from e
 
     async with _get_or_create_lock(_segment_write_locks, _segment_lock_key(sid, start_time)):
-        languages = await _translation_call(get_session_languages(redis_client, sid))
+        async with _broadcast_segment_editing(sid, start_time):
+            languages = await _translation_call(get_session_languages(redis_client, sid))
 
-        original, context = await _load_committed_segment_with_context(sid, start_time)
-        if original is None:
-            raise HTTPException(status_code=404, detail="Segment not found")
+            original, context = await _load_committed_segment_with_context(sid, start_time)
+            if original is None:
+                raise HTTPException(status_code=404, detail="Segment not found")
 
-        # translate_transcription mutates and returns what it is handed, so it gets
-        # wire-shaped copies rather than the loaded documents.
-        translation_input = _segment_wire_shape(original)
-        clean_context = [_segment_wire_shape(segment) for segment in context]
-        revised = await _translation_call(
-            translate_transcription(
-                sid,
-                translation_input,
-                {"transcriptions": clean_context},
-                redis_client,
-                skip_correction=True,
-                corrected_override=corrected,
-            )
-        )
-
-        translated = ((revised or {}).get("result") or {}).get("translated") or {}
-        failed_languages = [
-            language
-            for language in languages
-            if not isinstance(translated.get(language), str)
-            or not translated[language].strip()
-        ]
-        if failed_languages:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Translation failed for: {', '.join(failed_languages)}",
+            # translate_transcription mutates and returns what it is handed, so it gets
+            # wire-shaped copies rather than the loaded documents.
+            translation_input = _segment_wire_shape(original)
+            clean_context = [_segment_wire_shape(segment) for segment in context]
+            revised = await _translation_call(
+                translate_transcription(
+                    sid,
+                    translation_input,
+                    {"transcriptions": clean_context},
+                    redis_client,
+                    skip_correction=True,
+                    corrected_override=corrected,
+                )
             )
 
-        canonical = _segment_wire_shape(revised)
-        await _persist_segment_revision(sid, original, canonical)
-        await _publish_segment_updated(sid, canonical)
-        return canonical
+            translated = ((revised or {}).get("result") or {}).get("translated") or {}
+            failed_languages = [
+                language
+                for language in languages
+                if not isinstance(translated.get(language), str)
+                or not translated[language].strip()
+            ]
+            if failed_languages:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Translation failed for: {', '.join(failed_languages)}",
+                )
+
+            canonical = _segment_wire_shape(revised)
+            await _persist_segment_revision(sid, original, canonical)
+            await _publish_segment_updated(sid, canonical)
+            return canonical
 
 
 async def _update_committed_segment(
@@ -3825,36 +3847,38 @@ async def _update_committed_segment(
     Only the supplied fields change: an omitted `corrected` keeps the stored one
     and `translated` merges over the stored languages."""
     async with _get_or_create_lock(_segment_write_locks, _segment_lock_key(sid, start_time)):
-        original, _ = await _load_committed_segment_with_context(sid, start_time)
-        if original is None:
-            raise HTTPException(status_code=404, detail="Segment not found")
+        async with _broadcast_segment_editing(sid, start_time):
+            original, _ = await _load_committed_segment_with_context(sid, start_time)
+            if original is None:
+                raise HTTPException(status_code=404, detail="Segment not found")
 
-        stored = original.get("result") or {}
-        revised = _segment_wire_shape(original)
-        revised["result"] = {
-            **stored,
-            "corrected": corrected if corrected is not None else (stored.get("corrected") or original.get("text") or ""),
-            "translated": {**(stored.get("translated") or {}), **(translated or {})},
-        }
-        await _persist_segment_revision(sid, original, revised)
-        await _publish_segment_updated(sid, revised)
-        return revised
+            stored = original.get("result") or {}
+            revised = _segment_wire_shape(original)
+            revised["result"] = {
+                **stored,
+                "corrected": corrected if corrected is not None else (stored.get("corrected") or original.get("text") or ""),
+                "translated": {**(stored.get("translated") or {}), **(translated or {})},
+            }
+            await _persist_segment_revision(sid, original, revised)
+            await _publish_segment_updated(sid, revised)
+            return revised
 
 
 async def _delete_committed_segment(sid: str, start_time: float) -> None:
     """Delete one committed segment from Mongo and the Redis cache, then publish it."""
     key = _segment_lock_key(sid, start_time)
     async with _get_or_create_lock(_segment_write_locks, key):
-        result = await transcription_segments_collection.delete_one(
-            {"sid": sid, "start_time": start_time, "partial": {"$ne": True}}
-        )
-        # A just-committed line may exist only in the cache, its initial write
-        # still queued; the tombstone makes that write a no-op.
-        removed = await redis_client.zremrangebyscore(f"transcription:{sid}:list", start_time, start_time)
-        if not result.deleted_count and not removed:
-            raise HTTPException(status_code=404, detail="Segment not found")
-        _deleted_segments[key] = True
-    await _publish_segment_deleted(sid, start_time)
+        async with _broadcast_segment_editing(sid, start_time):
+            result = await transcription_segments_collection.delete_one(
+                {"sid": sid, "start_time": start_time, "partial": {"$ne": True}}
+            )
+            # A just-committed line may exist only in the cache, its initial write
+            # still queued; the tombstone makes that write a no-op.
+            removed = await redis_client.zremrangebyscore(f"transcription:{sid}:list", start_time, start_time)
+            if not result.deleted_count and not removed:
+                raise HTTPException(status_code=404, detail="Segment not found")
+            _deleted_segments[key] = True
+            await _publish_segment_deleted(sid, start_time)
 
 
 def _seconds_to_srt_timestamp(seconds: float) -> str:
